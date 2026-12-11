@@ -21,8 +21,15 @@ GUI_SRC     := .
 GUI_BIN     := $(GUI_DIR)/bin/dbdiff-gui
 FRONTEND    := $(GUI_DIR)/frontend
 
-# 旧 pingcap/tidb 依赖在 Go 1.23+ 需要关闭 linkname 检查
+# 旧 pingcap/tidb 依赖在 Go 1.23+ 需要关闭 linkname 检查；
+# Go 1.22 及更早版本的链接器没有 -checklinkname 参数，加上会直接报错
+GO_MAJOR_MINOR := $(shell go env GOVERSION 2>/dev/null | awk -F'[^0-9]+' '{print $$2, $$3}')
+CHECKLINKNAME_OK := $(shell echo "$(GO_MAJOR_MINOR)" | awk '{print ($$1 > 1 || ($$1 == 1 && $$2 >= 23)) ? "yes" : "no"}')
+ifeq ($(CHECKLINKNAME_OK),yes)
 CLI_LDFLAGS := -checklinkname=0 -w -s
+else
+CLI_LDFLAGS := -w -s
+endif
 # GUI 按 Wails 生产参数编译
 GUI_LDFLAGS := -w -s
 GUI_TAGS    := production
