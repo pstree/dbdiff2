@@ -101,6 +101,45 @@ func TestRunDiff(t *testing.T) {
 	}
 }
 
+func TestRecompareTable(t *testing.T) {
+	service := NewConfigService()
+	cfg, err := service.LoadConfig()
+	if err != nil {
+		t.Fatalf("load config failed: %v", err)
+	}
+	if len(cfg.IncludeTable) == 0 {
+		t.Skip("no table to check")
+	}
+	table := cfg.IncludeTable[0]
+
+	outDir := t.TempDir()
+	otherPath := filepath.Join(outDir, "other_insert.sql")
+	if err := os.WriteFile(otherPath, []byte("INSERT INTO `other` VALUES (1);\n"), 0644); err != nil {
+		t.Fatalf("write the sql of the other table failed: %v", err)
+	}
+
+	cfg.OutDir = outDir
+	stat, err := service.RecompareTable(*cfg, "`"+cfg.Target.Database+"`.`"+table+"`")
+	if err != nil {
+		t.Fatalf("recompare failed: %v", err)
+	}
+	if plainTableName(stat.Table) != table {
+		t.Fatalf("expect the stat of %s, got %q", table, stat.Table)
+	}
+
+	// the recompare writes the sql into a temporary directory, the sql of the
+	// other tables in the output directory must be kept.
+	if content := readFile(otherPath); !strings.Contains(content, "`other`") {
+		t.Fatalf("the sql of the other tables should be kept, got %q", content)
+	}
+
+	names, err := filepath.Glob(filepath.Join(outDir, "*.sql"))
+	if err != nil {
+		t.Fatalf("list the sql files failed: %v", err)
+	}
+	t.Logf("stat %+v, sql files %v", *stat, names)
+}
+
 func TestReadSQLPreview(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "t_insert.sql")
 

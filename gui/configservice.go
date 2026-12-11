@@ -275,6 +275,135 @@ func (s *ConfigService) RunDiff(cfg DiffConfig) (*RunResult, error) {
 	return result, nil
 }
 
+// RecompareTable runs the diff inspector for one table again and returns the new
+// stat. The sql of the table is generated into a temporary directory first,
+// because the sql writer truncates all the sql files of the output directory, and
+// then the files of this table replace the ones of the last run.
+func (s *ConfigService) RecompareTable(cfg DiffConfig, table string) (*TableStat, error) {
+	plain := plainTableName(table)
+	if plain == "" {
+		return nil, fmt.Errorf("非法的表名: %s", table)
+	}
+
+	s.mu.Lock()
+	if s.cancel != nil {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("对比任务正在运行，请等待结束或先停止")
+	}
+	if _, err := os.Stat(s.binPath); err != nil {
+		if _, err = s.buildCLI(); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	s.mu.Unlock()
+
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		s.cancel = nil
+		s.mu.Unlock()
+	}()
+
+	tmpDir, err := os.MkdirTemp("", "dbdiff-recompare-")
+	if err != nil {
+		return nil, fmt.Errorf("创建临时目录失败: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	// the checkpoint is disabled so that the whole table is compared again.
+	runCfg := cfg
+	runCfg.IncludeTable = []string{plain}
+	runCfg.UseCheckpoint = false
+	runCfg.OutDir = filepath.Join(tmpDir, "sql")
+	runCfg.LogFile = filepath.Join(tmpDir, "recompare.log")
+
+	cfgPath := filepath.Join(tmpDir, configFileName)
+	if err := writeConfigFile(cfgPath, runCfg); err != nil {
+		return nil, err
+	}
+
+	lines := make([]string, 0, 64)
+	var linesMu sync.Mutex
+	appendLine := func(source, line string) {
+		linesMu.Lock()
+		lines = append(lines, line)
+		linesMu.Unlock()
+
+		if s.app != nil {
+			s.app.Event.Emit(eventLog, LogLine{Source: source, Line: line})
+		}
+	}
+
+	pr, pw := io.Pipe()
+	cmd := exec.CommandContext(ctx, s.binPath, "-config", cfgPath)
+	cmd.Dir = s.root
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+
+	if err := cmd.Start(); err != nil {
+		_ = pw.Close()
+		return nil, fmt.Errorf("启动对比程序失败: %v", err)
+	}
+
+	go s.scanLines(pr, "recompare", appendLine)
+	go s.tailLogFile(ctx, runCfg.LogFile, appendLine)
+
+	waitErr := cmd.Wait()
+	_ = pw.Close()
+	// give the log tail a chance to flush the last lines.
+	time.Sleep(300 * time.Millisecond)
+
+	linesMu.Lock()
+	stats := parseTableStats(lines)
+	linesMu.Unlock()
+
+	if len(stats) == 0 {
+		if waitErr != nil {
+			return nil, fmt.Errorf("对比 %s 失败: %v", plain, waitErr)
+		}
+		return nil, fmt.Errorf("未获取到 %s 的对比结果，请查看日志", plain)
+	}
+
+	stat := stats[0]
+	if err := s.replaceTableSQL(runCfg.OutDir, cfg.OutDir, stat.Table); err != nil {
+		return nil, err
+	}
+
+	return &stat, nil
+}
+
+// replaceTableSQL copies the sql files of one table from the temporary directory
+// into the output directory, the stale file is removed when the table has no sql
+// of this kind any more.
+func (s *ConfigService) replaceTableSQL(tmpOutDir, outDir, tableName string) error {
+	dir := s.sqlDir(outDir)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("创建输出目录失败: %v", err)
+	}
+
+	base := sqlFileBase(tableName)
+	for _, dmlType := range []string{"insert", "update", "delete"} {
+		src := filepath.Join(tmpOutDir, base+"_"+dmlType+".sql")
+		dst := filepath.Join(dir, base+"_"+dmlType+".sql")
+
+		if _, err := os.Stat(src); err != nil {
+			if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("删除旧 SQL 失败: %v", err)
+			}
+			continue
+		}
+		if err := copyFile(src, dst); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // Stop stops the running compare task.
 func (s *ConfigService) Stop() {
 	s.mu.Lock()
@@ -375,6 +504,12 @@ func applyConfigDefaults(cfg *DiffConfig, content []byte) {
 
 // saveConfigFile writes the config into the config file.
 func (s *ConfigService) saveConfigFile(cfg DiffConfig) error {
+	return writeConfigFile(s.cfgPath, cfg)
+}
+
+// writeConfigFile validates the config and writes it into the path, the path can
+// be a temporary config file of the single table compare.
+func writeConfigFile(path string, cfg DiffConfig) error {
 	if err := validateConfig(cfg); err != nil {
 		return err
 	}
@@ -397,7 +532,7 @@ func (s *ConfigService) saveConfigFile(cfg DiffConfig) error {
 		return fmt.Errorf("序列化配置失败: %v", err)
 	}
 
-	if err := os.WriteFile(s.cfgPath, append(content, '\n'), 0644); err != nil {
+	if err := os.WriteFile(path, append(content, '\n'), 0644); err != nil {
 		return fmt.Errorf("写入配置文件失败: %v", err)
 	}
 
@@ -516,11 +651,7 @@ func (s *ConfigService) readNewLines(path string, offset *int64, pending *string
 
 // readSQLFiles reads the generated sql files.
 func (s *ConfigService) readSQLFiles(outDir string) SQLFiles {
-	if outDir == "" {
-		outDir = "sql"
-	}
-
-	dir := s.absPath(outDir)
+	dir := s.sqlDir(outDir)
 
 	return SQLFiles{OutDir: dir, Tables: readTableSQLFiles(dir)}
 }
@@ -610,6 +741,52 @@ func (s *ConfigService) absPath(path string) string {
 	}
 
 	return filepath.Join(s.root, path)
+}
+
+// sqlDir returns the absolute directory of the generated sql files.
+func (s *ConfigService) sqlDir(outDir string) string {
+	if outDir == "" {
+		outDir = "sql"
+	}
+
+	return s.absPath(outDir)
+}
+
+// plainTableName returns the plain table name of `db`.`table`.
+func plainTableName(name string) string {
+	plain := strings.ReplaceAll(strings.TrimSpace(name), "`", "")
+	if index := strings.LastIndex(plain, "."); index >= 0 {
+		plain = plain[index+1:]
+	}
+
+	return strings.TrimSpace(plain)
+}
+
+// sqlFileBase returns the file name base of the sql files of one table, it is the
+// qualified table name without the backticks.
+func sqlFileBase(name string) string {
+	return strings.ReplaceAll(strings.TrimSpace(name), "`", "")
+}
+
+// copyFile replaces the destination file with the content of the source file.
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("读取 %s 失败: %v", filepath.Base(src), err)
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		return fmt.Errorf("写入 %s 失败: %v", filepath.Base(dst), err)
+	}
+
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return fmt.Errorf("写入 %s 失败: %v", filepath.Base(dst), err)
+	}
+
+	return out.Close()
 }
 
 // parseTableStats parses the table statistics from the log lines.

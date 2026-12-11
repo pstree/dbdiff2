@@ -206,18 +206,18 @@ h3 {
   padding: 2px 14px;
   white-space: pre-wrap;
   word-break: break-all;
-  color: #b9c2d6;
+  color: var(--code-text);
 }
 
 .line.stat {
   color: var(--text);
-  background: rgba(79, 140, 255, 0.07);
+  background: var(--accent-soft);
 }
 
 .tag {
   flex: none;
   width: 38px;
-  color: #5d6a85;
+  color: var(--muted);
   font-size: 11px;
 }
 
@@ -226,7 +226,7 @@ h3 {
 }
 
 .line.process .tag {
-  color: #7d8aa5;
+  color: var(--muted);
 }
 
 .text {

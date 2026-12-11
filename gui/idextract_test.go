@@ -50,6 +50,42 @@ func TestWhereID(t *testing.T) {
 	}
 }
 
+func TestExtractAllIDs(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"ztlj_hub.t_insert.sql": "INSERT INTO `t`(`id`,`name`) VALUES (7,'a');\n" +
+			"INSERT INTO `t`(`id`,`name`) VALUES (8,'b');\n",
+		"ztlj_hub.t_update.sql": "UPDATE `t` SET `name` = 'x' WHERE `id` = 10 AND `name` = 'a';\n",
+		"ztlj_hub.t2_delete.sql": "DELETE FROM `t2` WHERE `id` = 10 AND `name` = 'x';\n",
+		// the id files of the last extraction must be ignored
+		"ztlj_hub.t_insert_ids.sql": "7,8\n",
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
+			t.Fatalf("write %s failed: %v", name, err)
+		}
+	}
+
+	service := NewConfigService()
+	summary, err := service.ExtractAllIDs(dir)
+	if err != nil {
+		t.Fatalf("extract all ids failed: %v", err)
+	}
+	if summary.Tables != 2 || summary.Files != 3 || summary.IDs != 4 || summary.Failures != 0 {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+
+	content := readFile(filepath.Join(dir, "ztlj_hub.t_insert_ids.sql"))
+	if strings.TrimSpace(content) != "7,8" {
+		t.Fatalf("unexpected insert id file: %q", content)
+	}
+	content = readFile(filepath.Join(dir, "ztlj_hub.t_update_ids.sql"))
+	want := "name\n10\n"
+	if content != want {
+		t.Fatalf("unexpected update id file: %q, want %q", content, want)
+	}
+}
+
 func TestUpdateSetFields(t *testing.T) {
 	cases := []struct {
 		sql  string

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -14,6 +15,8 @@ const (
 	idPreviewLines = 20
 	// maxSQLLineSize is the max length of one sql line which the scanner accepts.
 	maxSQLLineSize = 8 * 1024 * 1024
+	// maxIDErrors is the max number of the errors kept by the batch extraction.
+	maxIDErrors = 5
 )
 
 // IDFile is the generated id file of one table and one sql type.
@@ -29,6 +32,17 @@ type IDFile struct {
 	Preview string `json:"preview"`
 }
 
+// IDSummary is the result of extracting the ids of all the tables.
+type IDSummary struct {
+	Tables int `json:"tables"`
+	Files  int `json:"files"`
+	IDs    int `json:"ids"`
+	// Failures is the number of the files which failed to be extracted.
+	Failures int `json:"failures"`
+	// Errors is a part of the failures.
+	Errors []string `json:"errors"`
+}
+
 // ExtractIDs extracts the ids from the generated sql of one table and writes them
 // into `<table>_<type>_ids.sql` in the same directory:
 //
@@ -36,20 +50,78 @@ type IDFile struct {
 //	delete: one line, the ids joined by ','
 //	update: one field group per two lines, the updated columns then the ids
 func (s *ConfigService) ExtractIDs(outDir, table, dmlType string) (*IDFile, error) {
+	if err := validateIDTarget(table, dmlType); err != nil {
+		return nil, err
+	}
+
+	return extractIDFile(s.sqlDir(outDir), table, dmlType)
+}
+
+// ExtractAllIDs extracts the ids of every table in the sql directory, the
+// generated `<table>_<type>_ids.sql` files are written next to the sql files.
+func (s *ConfigService) ExtractAllIDs(outDir string) (*IDSummary, error) {
+	dir := s.sqlDir(outDir)
+	names, err := filepath.Glob(filepath.Join(dir, "*.sql"))
+	if err != nil {
+		return nil, fmt.Errorf("读取 %s 目录失败: %v", dir, err)
+	}
+	sort.Strings(names)
+
+	summary := &IDSummary{}
+	tables := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		table, dmlType, ok := parseSQLFileName(filepath.Base(name))
+		if !ok {
+			continue
+		}
+
+		file, err := extractIDFile(dir, table, dmlType)
+		if err != nil {
+			summary.Failures++
+			if len(summary.Errors) < maxIDErrors {
+				summary.Errors = append(summary.Errors, err.Error())
+			}
+			continue
+		}
+
+		tables[table] = struct{}{}
+		summary.Files++
+		summary.IDs += file.Count
+	}
+	summary.Tables = len(tables)
+
+	return summary, nil
+}
+
+// validateIDTarget checks the table and the dml type of the extracted ids.
+func validateIDTarget(table, dmlType string) error {
 	if table == "" || strings.ContainsAny(table, `/\`) || strings.Contains(table, "..") {
-		return nil, fmt.Errorf("非法的表名: %s", table)
+		return fmt.Errorf("非法的表名: %s", table)
 	}
 	switch dmlType {
 	case "insert", "update", "delete":
 	default:
-		return nil, fmt.Errorf("未知的 SQL 类型: %s", dmlType)
+		return fmt.Errorf("未知的 SQL 类型: %s", dmlType)
 	}
 
-	dir := s.absPath(outDir)
-	if dir == "" {
-		dir = s.absPath("sql")
+	return nil
+}
+
+// parseSQLFileName returns the table and the dml type of a generated sql file,
+// the file is named as `<table>_<dmlType>.sql`.
+func parseSQLFileName(name string) (string, string, bool) {
+	for _, dmlType := range []string{"insert", "update", "delete"} {
+		suffix := "_" + dmlType + ".sql"
+		if strings.HasSuffix(name, suffix) {
+			return strings.TrimSuffix(name, suffix), dmlType, true
+		}
 	}
 
+	return "", "", false
+}
+
+// extractIDFile extracts the ids of one table and one sql type.
+func extractIDFile(dir, table, dmlType string) (*IDFile, error) {
 	srcPath := filepath.Join(dir, fmt.Sprintf("%s_%s.sql", table, dmlType))
 	file, err := os.Open(srcPath)
 	if err != nil {

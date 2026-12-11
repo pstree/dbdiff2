@@ -42,6 +42,16 @@ export function ExtractIDs(outDir: string, table: string, dmlType: string): $Can
 }
 
 /**
+ * ExtractAllIDs extracts the ids of every table in the sql directory, the
+ * generated `<table>_<type>_ids.sql` files are written next to the sql files.
+ */
+export function ExtractAllIDs(outDir: string): $CancellablePromise<$models.IDSummary | null> {
+    return $Call.ByID(2191128199, outDir).then(($result: any) => {
+        return $$createType12($result);
+    });
+}
+
+/**
  * Info returns the paths which are used by the application.
  */
 export function Info(): $CancellablePromise<$models.AppInfo> {
@@ -80,6 +90,18 @@ export function LoadSQL(outDir: string): $CancellablePromise<$models.SQLFiles> {
  */
 export function OpenOutDir(outDir: string): $CancellablePromise<void> {
     return $Call.ByID(2573880736, outDir);
+}
+
+/**
+ * RecompareTable runs the diff inspector for one table again and returns the new
+ * stat. The sql of the table is generated into a temporary directory first,
+ * because the sql writer truncates all the sql files of the output directory, and
+ * then the files of this table replace the ones of the last run.
+ */
+export function RecompareTable(cfg: $models.DiffConfig, table: string): $CancellablePromise<$models.TableStat | null> {
+    return $Call.ByID(1518887251, cfg, table).then(($result: any) => {
+        return $$createType10($result);
+    });
 }
 
 /**
@@ -122,3 +144,7 @@ const $$createType5 = $Create.Nullable($$createType4);
 const $$createType6 = $models.SQLFiles.createFrom;
 const $$createType7 = $models.RunResult.createFrom;
 const $$createType8 = $Create.Nullable($$createType7);
+const $$createType9 = $models.TableStat.createFrom;
+const $$createType10 = $Create.Nullable($$createType9);
+const $$createType11 = $models.IDSummary.createFrom;
+const $$createType12 = $Create.Nullable($$createType11);

@@ -1,3 +1,4 @@
+/* 暗色主题（默认），白天模式的变量在下面覆盖 */
 :root {
   --bg: #0f1219;
   --bg-soft: #12161f;
@@ -8,13 +9,57 @@
   --text: #e7ebf5;
   --muted: #8d97ab;
   --accent: #4f8cff;
+  --accent-hover: #3f7bf0;
   --accent-soft: rgba(79, 140, 255, 0.14);
   --ok: #2fbf71;
   --warn: #f5a524;
   --danger: #ff5f5f;
+  /* 与主题相关的装饰色 */
+  --bg-glow: rgba(79, 140, 255, 0.12);
+  --topbar-bg: rgba(18, 22, 31, 0.75);
+  --overlay: rgba(8, 10, 14, 0.62);
+  --shadow: rgba(0, 0, 0, 0.45);
+  --fill-subtle: rgba(255, 255, 255, 0.015);
+  --fill-hover: rgba(255, 255, 255, 0.03);
+  --code-text: #cdd6e8;
+  --scroll-thumb: #2a3345;
+  --scroll-thumb-hover: #384566;
+  --btn-hover-bg: #232c3d;
+  --btn-hover-border: #3b4a66;
   --radius: 12px;
   --mono: 'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, monospace;
+  color-scheme: dark;
   font-family: 'Inter', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+/* 白天模式 */
+:root[data-theme='light'] {
+  --bg: #f4f6fb;
+  --bg-soft: #f8fafd;
+  --panel: #ffffff;
+  --panel-2: #eef2f9;
+  --border: #e2e7f1;
+  --border-strong: #ccd5e5;
+  --text: #1b2233;
+  --muted: #68718a;
+  --accent: #2f6feb;
+  --accent-hover: #2560d8;
+  --accent-soft: rgba(47, 111, 235, 0.1);
+  --ok: #12924f;
+  --warn: #b0700c;
+  --danger: #d93a3a;
+  --bg-glow: rgba(47, 111, 235, 0.1);
+  --topbar-bg: rgba(255, 255, 255, 0.78);
+  --overlay: rgba(20, 26, 38, 0.38);
+  --shadow: rgba(24, 34, 54, 0.18);
+  --fill-subtle: rgba(24, 34, 54, 0.03);
+  --fill-hover: rgba(24, 34, 54, 0.05);
+  --code-text: #2b3448;
+  --scroll-thumb: #c8d1e0;
+  --scroll-thumb-hover: #b0bccf;
+  --btn-hover-bg: #e6ecf7;
+  --btn-hover-border: #c3cfe2;
+  color-scheme: light;
 }
 
 * {
@@ -29,7 +74,7 @@ body,
 }
 
 body {
-  background: radial-gradient(circle at 15% -10%, rgba(79, 140, 255, 0.12), transparent 45%), var(--bg);
+  background: radial-gradient(circle at 15% -10%, var(--bg-glow), transparent 45%), var(--bg);
   color: var(--text);
   font-size: 14px;
   line-height: 1.5;
@@ -47,14 +92,14 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #2a3345;
+  background: var(--scroll-thumb);
   border-radius: 8px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #384566;
+  background: var(--scroll-thumb-hover);
   background-clip: content-box;
 }
 
@@ -71,8 +116,8 @@ button {
 }
 
 button:hover:not(:disabled) {
-  background: #232c3d;
-  border-color: #3b4a66;
+  background: var(--btn-hover-bg);
+  border-color: var(--btn-hover-border);
 }
 
 button:active:not(:disabled) {
@@ -92,8 +137,8 @@ button.primary {
 }
 
 button.primary:hover:not(:disabled) {
-  background: #3f7bf0;
-  border-color: #3f7bf0;
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 button.danger {

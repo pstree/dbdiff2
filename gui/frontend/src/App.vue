@@ -9,6 +9,43 @@ import SqlPanel from './components/SqlPanel.vue'
 
 const statRegexp = /表：(.+?) 新增 (\d+) 行 修改 (\d+) 行 删除 (\d+) 行 耗时 (\d+h\d+m\d+s)/
 
+// 主题保存在 localStorage，没有记录时使用暗色
+type Theme = 'dark' | 'light'
+
+const themeKey = 'dbdiff-theme'
+
+function loadTheme(): Theme {
+  try {
+    const saved = localStorage.getItem(themeKey)
+    if (saved === 'dark' || saved === 'light') {
+      return saved
+    }
+  } catch {
+    // 隐私模式下 localStorage 不可用，直接使用默认主题
+  }
+
+  return 'dark'
+}
+
+const theme = ref<Theme>(loadTheme())
+
+function applyTheme(value: Theme): void {
+  document.documentElement.dataset.theme = value
+  try {
+    localStorage.setItem(themeKey, value)
+  } catch {
+    // 写入失败不影响本次切换
+  }
+}
+
+// 在挂载前写入，首帧就是正确的主题
+document.documentElement.dataset.theme = theme.value
+
+function toggleTheme(): void {
+  theme.value = theme.value === 'dark' ? 'light' : 'dark'
+  applyTheme(theme.value)
+}
+
 // 高级参数在 JSON 里是带连字符的键，单独用一个对象保存，避免在模板里写下标访问
 const advanced = reactive({ chunkSize: 5000, threadCount: 8, useChecksum: true, useCheckpoint: true })
 
@@ -35,6 +72,10 @@ const stats = ref<TableStat[]>([])
 const sql = ref<SQLFiles>({ outDir: '', tables: [] })
 const selectedTable = ref('')
 const running = ref(false)
+// reRunning is the table which is being compared again, empty means no single table task.
+const reRunning = ref('')
+// extractingIDs is true while the ids of every table are being extracted.
+const extractingIDs = ref(false)
 const building = ref(false)
 const saving = ref(false)
 const showConfig = ref(false)
@@ -114,6 +155,9 @@ const statusText = computed(() => {
   if (running.value) {
     return '正在对比'
   }
+  if (reRunning.value) {
+    return '正在重新对比'
+  }
   if (!lastRun.value) {
     return '待运行'
   }
@@ -122,7 +166,7 @@ const statusText = computed(() => {
 })
 
 const statusKind = computed(() => {
-  if (running.value) {
+  if (running.value || reRunning.value) {
     return 'busy'
   }
   if (!lastRun.value) {
@@ -282,7 +326,7 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 async function run(): Promise<void> {
-  if (running.value) {
+  if (running.value || reRunning.value) {
     return
   }
 
@@ -317,6 +361,69 @@ async function stop(): Promise<void> {
     flash('已发送停止信号')
   } catch (err) {
     flash(errorText(err), 'error')
+  }
+}
+
+// recompare runs the compare of one table again and replaces the row's result,
+// the sql of the table is rewritten by the backend.
+async function recompare(item: TableStat): Promise<void> {
+  if (running.value || reRunning.value) {
+    return
+  }
+
+  reRunning.value = item.table
+  progress.value = ''
+  try {
+    const stat = await ConfigService.RecompareTable(collectConfig(), item.table)
+    if (!stat) {
+      flash(`未获取到 ${normalizeTable(item.table)} 的对比结果`, 'error')
+      return
+    }
+
+    const index = stats.value.findIndex((row) => row.table === stat.table)
+    if (index >= 0) {
+      stats.value.splice(index, 1, stat)
+    } else {
+      stats.value.push(stat)
+    }
+    selectedTable.value = stat.table
+    await refreshSQL()
+    flash(`已重新对比：${normalizeTable(stat.table)}`)
+  } catch (err) {
+    flash(errorText(err), 'error')
+  } finally {
+    reRunning.value = ''
+  }
+}
+
+// extractAllIDs writes the `<table>_<type>_ids.sql` files of every table which
+// has generated sql, the files are written next to the sql files.
+async function extractAllIDs(): Promise<void> {
+  if (extractingIDs.value || running.value || reRunning.value) {
+    return
+  }
+
+  extractingIDs.value = true
+  try {
+    const summary = await ConfigService.ExtractAllIDs(config.outDir)
+    if (!summary) {
+      flash('未返回提取结果', 'error')
+      return
+    }
+    if (summary.failures > 0) {
+      const first = summary.errors && summary.errors.length > 0 ? `：${summary.errors[0]}` : ''
+      flash(
+        `已提取 ${summary.tables} 张表、${summary.ids} 个 ID，${summary.failures} 个文件失败${first}`,
+        'error'
+      )
+      return
+    }
+
+    flash(`已提取 ${summary.tables} 张表、${summary.files} 个 ID 文件、共 ${summary.ids} 个 ID`)
+  } catch (err) {
+    flash(errorText(err), 'error')
+  } finally {
+    extractingIDs.value = false
   }
 }
 
@@ -371,13 +478,44 @@ onMounted(async () => {
 
       <div class="topbar-right">
         <span class="pill" :class="statusKind"><i></i>{{ statusText }}</span>
-        <span class="pill" :class="{ ok: info?.cliExists }">{{ info?.cliExists ? 'CLI 已就绪' : 'CLI 未编译' }}</span>
+        <span class="pill" :class="{ ok: info?.cliExists }">{{ info?.cliExists ? ' 已就绪' : 'CLI 未编译' }}</span>
         <span class="config-path" :title="info?.configPath || ''">{{ info?.configPath || '' }}</span>
 
         <div class="topbar-actions">
+          <button
+            class="ghost theme-toggle"
+            :title="theme === 'dark' ? '切换到白天模式' : '切换到黑夜模式'"
+            @click="toggleTheme"
+          >
+            <svg
+              v-if="theme === 'dark'"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.7"
+              stroke-linecap="round"
+            >
+              <circle cx="12" cy="12" r="4.2" />
+              <path
+                d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.2 5.2l1.6 1.6M17.2 17.2l1.6 1.6M18.8 5.2l-1.6 1.6M6.8 17.2l-1.6 1.6"
+              />
+            </svg>
+            <svg
+              v-else
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.7"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M20.6 15.1A8.6 8.6 0 0 1 8.9 3.4a8.6 8.6 0 1 0 11.7 11.7z" />
+            </svg>
+            {{ theme === 'dark' ?  '黑夜' : '白天' }}
+          </button>
           <button class="ghost" @click="openConfig">{{ showConfig ? '关闭配置' : '配置' }}</button>
-          <button class="primary" @click="run" :disabled="running">{{ running ? '对比中…' : '开始对比' }}</button>
-          <button class="danger" @click="stop" :disabled="!running">停止</button>
+          <button class="primary" @click="run" :disabled="running || reRunning !== ''">{{ running ? '对比中…' : '开始对比' }}</button>
+          <button class="danger" @click="stop" :disabled="!running && reRunning === ''">停止</button>
         </div>
       </div>
     </header>
@@ -475,40 +613,55 @@ onMounted(async () => {
         </div>
       </Teleport>
 
-      <section class="mid-col">
-        <div class="stat-grid">
-          <div class="tile">
-            <span class="tile-label">对比表数</span>
-            <strong>{{ stats.length }}</strong>
-          </div>
-          <div class="tile insert">
-            <span class="tile-label">新增行</span>
-            <strong>{{ totals.insert }}</strong>
-          </div>
-          <div class="tile update">
-            <span class="tile-label">修改行</span>
-            <strong>{{ totals.update }}</strong>
-          </div>
-          <div class="tile delete">
-            <span class="tile-label">删除行</span>
-            <strong>{{ totals.delete }}</strong>
-          </div>
-          <div class="tile cost">
-            <span class="tile-label">本次耗时</span>
-            <strong>{{ lastRun?.cost || '-' }}</strong>
-          </div>
+      <div class="stat-grid">
+        <div class="tile">
+          <span class="tile-label">对比表数</span>
+          <strong>{{ stats.length }}</strong>
         </div>
+        <div class="tile insert">
+          <span class="tile-label">新增行</span>
+          <strong>{{ totals.insert }}</strong>
+        </div>
+        <div class="tile update">
+          <span class="tile-label">修改行</span>
+          <strong>{{ totals.update }}</strong>
+        </div>
+        <div class="tile delete">
+          <span class="tile-label">删除行</span>
+          <strong>{{ totals.delete }}</strong>
+        </div>
+        <div class="tile cost">
+          <span class="tile-label">本次耗时</span>
+          <strong>{{ lastRun?.cost || '-' }}</strong>
+        </div>
+      </div>
 
+      <section class="mid-col">
         <div v-if="stats.length > 0" class="table-card">
-          <div class="table-list">
+          <header class="list-head">
+            <h3>表列表</h3>
+            <span class="list-count">{{ stats.length }} 张</span>
             <button
+              class="list-action"
+              :disabled="extractingIDs || running || reRunning !== ''"
+              title="把所有表的新增/修改/删除主键 id 汇总写入 *_ids.sql"
+              @click="extractAllIDs"
+            >
+              {{ extractingIDs ? '提取中…' : '提取全部 ID' }}
+            </button>
+          </header>
+
+          <div class="table-list">
+            <div
               v-for="item in stats"
               :key="item.table"
-              type="button"
               class="table-row"
               :class="{ active: item.table === selectedTable }"
               :title="item.table"
+              role="button"
+              tabindex="0"
               @click="selectTable(item.table)"
+              @keydown.enter="selectTable(item.table)"
             >
               <span class="row-name">{{ item.table }}</span>
               <span class="row-nums">
@@ -517,7 +670,17 @@ onMounted(async () => {
                 <b class="delete">-{{ item.delete }}</b>
               </span>
               <span class="row-cost">{{ item.cost }}</span>
-            </button>
+              <button
+                type="button"
+                class="row-retry"
+                :class="{ busy: reRunning === item.table }"
+                :disabled="running || reRunning !== ''"
+                title="只重新对比这张表"
+                @click.stop="recompare(item)"
+              >
+                {{ reRunning === item.table ? '对比中…' : '重新对比' }}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -528,7 +691,13 @@ onMounted(async () => {
       </section>
 
       <section class="log-row">
-        <LogPanel class="log-fill" :logs="logs" :progress="progress" :running="running" @clear="clearLogs" />
+        <LogPanel
+          class="log-fill"
+          :logs="logs"
+          :progress="progress"
+          :running="running || reRunning !== ''"
+          @clear="clearLogs"
+        />
       </section>
     </main>
 
@@ -555,7 +724,7 @@ onMounted(async () => {
   gap: 16px;
   padding: 14px 20px;
   border-bottom: 1px solid var(--border);
-  background: rgba(18, 22, 31, 0.75);
+  background: var(--topbar-bg);
   backdrop-filter: blur(6px);
 }
 
@@ -677,13 +846,28 @@ h1 {
   font-size: 12px;
 }
 
+/* 主题切换按钮：图标 + 将要切换到的模式 */
+.topbar-actions .theme-toggle {
+  min-width: 82px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.theme-toggle svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
 .layout {
   flex: 1;
   min-height: 0;
   display: grid;
-  /* 上排是表列表/SQL，下排的日志横跨两列；配置移到了顶部按钮打开的弹窗里 */
-  grid-template-columns: minmax(300px, 380px) minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr) 240px;
+  /* 顶排是横跨整宽的统计条，中间是表列表/SQL，下排的日志横跨两列 */
+  grid-template-columns: minmax(420px, 560px) minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) 240px;
   gap: 14px;
   padding: 14px 20px;
 }
@@ -703,7 +887,7 @@ h1 {
   flex-direction: column;
   gap: 14px;
   overflow-y: auto;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 24px 60px var(--shadow);
 }
 
 .modal-mask {
@@ -714,7 +898,7 @@ h1 {
   align-items: center;
   justify-content: center;
   padding: 20px;
-  background: rgba(8, 10, 14, 0.62);
+  background: var(--overlay);
   backdrop-filter: blur(2px);
 }
 
@@ -832,8 +1016,19 @@ h4 {
   padding-right: 2px;
 }
 
+.mid-col {
+  grid-column: 1;
+  grid-row: 2;
+}
+
+.right-col {
+  grid-column: 2;
+  grid-row: 2;
+}
+
 .log-row {
   grid-column: 1 / 3;
+  grid-row: 3;
   min-width: 0;
   display: flex;
 }
@@ -843,21 +1038,24 @@ h4 {
   min-height: 0;
 }
 
+/* 统计条：横跨整宽，五个指标横向排开 */
 .stat-grid {
+  grid-column: 1 / 3;
+  grid-row: 1;
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px;
-  flex: none;
 }
 
 .tile {
   border: 1px solid var(--border);
   background: var(--panel);
   border-radius: var(--radius);
-  padding: 12px 14px;
+  padding: 12px 16px;
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
   min-width: 0;
 }
 
@@ -898,10 +1096,52 @@ h4 {
   /* 撑满中间栏除统计卡片外的剩余高度，表多时在卡片内滚动 */
   flex: 1;
   min-height: 180px;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 表列表的标题条：标题 + 表数 + 提取全部 ID */
+.list-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--fill-subtle);
+}
+
+.list-head h3 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.list-count {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.list-action {
+  margin-left: auto;
+  padding: 3px 10px;
+  font-size: 11px;
+  color: var(--muted);
+  background: transparent;
+  border-color: var(--border);
+  flex: none;
+}
+
+.list-action:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: rgba(79, 140, 255, 0.45);
+  background: var(--accent-soft);
 }
 
 .table-list {
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 4px;
   display: flex;
@@ -923,10 +1163,11 @@ h4 {
   font-size: 12px;
   text-align: left;
   cursor: pointer;
+  user-select: none;
 }
 
 .table-row:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--fill-hover);
 }
 
 .table-row.active {
@@ -975,6 +1216,32 @@ h4 {
   font-size: 11px;
   color: var(--accent);
   font-variant-numeric: tabular-nums;
+}
+
+/* 每行右侧的重新对比按钮，点击不会触发行本身的选中 */
+.row-retry {
+  flex: none;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.row-retry:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: rgba(79, 140, 255, 0.45);
+  background: var(--accent-soft);
+}
+
+.row-retry.busy {
+  color: var(--accent);
+  border-color: rgba(79, 140, 255, 0.45);
+  background: var(--accent-soft);
+  opacity: 1;
 }
 
 .statusbar {

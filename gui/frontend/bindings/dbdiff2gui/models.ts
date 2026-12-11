@@ -238,6 +238,58 @@ export class IDFile {
 }
 
 /**
+ * IDSummary is the result of extracting the ids of all the tables.
+ */
+export class IDSummary {
+    "tables": number;
+    "files": number;
+    "ids": number;
+
+    /**
+     * Failures is the number of the files which failed to be extracted.
+     */
+    "failures": number;
+
+    /**
+     * Errors is a part of the failures.
+     */
+    "errors": string[];
+
+    /** Creates a new IDSummary instance. */
+    constructor($$source: Partial<IDSummary> = {}) {
+        if (!("tables" in $$source)) {
+            this["tables"] = 0;
+        }
+        if (!("files" in $$source)) {
+            this["files"] = 0;
+        }
+        if (!("ids" in $$source)) {
+            this["ids"] = 0;
+        }
+        if (!("failures" in $$source)) {
+            this["failures"] = 0;
+        }
+        if (!("errors" in $$source)) {
+            this["errors"] = [];
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new IDSummary instance from a string or object.
+     */
+    static createFrom($$source: any = {}): IDSummary {
+        const $$createField4_0 = $$createType1;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("errors" in $$parsedSource) {
+            $$parsedSource["errors"] = $$createField4_0($$parsedSource["errors"]);
+        }
+        return new IDSummary($$parsedSource as Partial<IDSummary>);
+    }
+}
+
+/**
  * LogLine is one line of the output.
  */
 export class LogLine {
@@ -507,3 +559,4 @@ const $$createType5 = SQLFiles.createFrom;
 const $$createType6 = TableSQL.createFrom;
 const $$createType7 = $Create.Array($$createType6);
 const $$createType8 = SQLPreview.createFrom;
+const $$createType9 = IDSummary.createFrom;

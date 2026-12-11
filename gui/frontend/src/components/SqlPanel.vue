@@ -247,7 +247,7 @@ h3 {
   padding: 5px 10px;
   font-size: 11px;
   border-bottom: 1px solid var(--border);
-  background: rgba(79, 140, 255, 0.06);
+  background: var(--accent-soft);
   min-width: 0;
 }
 
@@ -305,7 +305,7 @@ h3 {
   gap: 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.015);
+  background: var(--fill-subtle);
 }
 
 .dot {
@@ -348,7 +348,7 @@ h3 {
   font-family: var(--mono);
   font-size: 12px;
   line-height: 1.6;
-  color: #cdd6e8;
+  color: var(--code-text);
   white-space: pre;
 }
 
