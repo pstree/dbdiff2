@@ -57,6 +57,58 @@ func TestWebTransportRoutes(t *testing.T) {
 	}
 }
 
+func TestWebTransportEnableDisable(t *testing.T) {
+	transport := newWebTransport(newEventHub())
+	transport.addr = "127.0.0.1:0"
+	assets := http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		_, _ = rw.Write([]byte("ok"))
+	})
+
+	if err := transport.ServeAssets(assets); err != nil {
+		t.Fatalf("serve assets failed: %v", err)
+	}
+	if transport.Enabled() {
+		t.Fatal("expect disabled after ServeAssets")
+	}
+
+	if err := transport.Enable(); err != nil {
+		t.Fatalf("enable failed: %v", err)
+	}
+	if !transport.Enabled() {
+		t.Fatal("expect enabled after Enable")
+	}
+
+	response, err := http.Get("http://" + transport.listener.Addr().String() + "/")
+	if err != nil {
+		t.Fatalf("request the enabled server failed: %v", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("expect 200 from the enabled server, got %d", response.StatusCode)
+	}
+
+	// 重复开启不报错，也不会起第二个监听
+	if err := transport.Enable(); err != nil {
+		t.Fatalf("enable twice failed: %v", err)
+	}
+
+	addr := transport.listener.Addr().String()
+	if err := transport.Disable(); err != nil {
+		t.Fatalf("disable failed: %v", err)
+	}
+	if transport.Enabled() {
+		t.Fatal("expect disabled after Disable")
+	}
+	if _, err := http.Get("http://" + addr + "/"); err == nil {
+		t.Fatal("expect the server to be closed")
+	}
+
+	// 没有开启时关闭不报错
+	if err := transport.Disable(); err != nil {
+		t.Fatalf("disable twice failed: %v", err)
+	}
+}
+
 func TestEventHubPublish(t *testing.T) {
 	hub := newEventHub()
 	server := httptest.NewServer(hub)

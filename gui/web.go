@@ -37,14 +37,23 @@ type webTransport struct {
 	ipc *application.HTTPTransport
 	hub *eventHub
 
-	server *http.Server
+	mu sync.Mutex
+	// assets is the handler of the frontend, it is set by wails before the
+	// browser server can be started.
+	assets http.Handler
+	// addr is the listen address of the browser server, ":18066" by default and
+	// replaced by a free port in the tests.
+	addr     string
+	listener net.Listener
+	server   *http.Server
 }
 
 // newWebTransport creates the transport which serves the browser access.
 func newWebTransport(hub *eventHub) *webTransport {
 	return &webTransport{
-		ipc: application.NewHTTPTransport(),
-		hub: hub,
+		ipc:  application.NewHTTPTransport(),
+		hub:  hub,
+		addr: fmt.Sprintf(":%d", webPort),
 	}
 }
 
@@ -59,9 +68,7 @@ func (t *webTransport) JSClient() []byte {
 // Stop closes the browser server first, otherwise the shutdown waits for the
 // open event streams.
 func (t *webTransport) Stop() error {
-	if t.server != nil {
-		_ = t.server.Close()
-	}
+	_ = t.Disable()
 
 	return t.ipc.Stop()
 }
@@ -74,25 +81,68 @@ func (t *webTransport) Handler() func(next http.Handler) http.Handler {
 }
 
 // ServeAssets is called by wails once the ipc is started, the handler serves the
-// whole frontend: the assets, the runtime calls and the event stream.
+// whole frontend: the assets, the runtime calls and the event stream. The server
+// is not started here, the browser access is disabled until Enable is called.
 func (t *webTransport) ServeAssets(assets http.Handler) error {
-	addr := fmt.Sprintf(":%d", webPort)
-	listener, err := net.Listen("tcp", addr)
-	if err != nil {
-		// the browser access is an extra, a busy port must not stop the app
-		fmt.Fprintf(os.Stderr, "web access is disabled, listen on %s failed: %v\n", addr, err)
+	t.mu.Lock()
+	t.assets = assets
+	t.mu.Unlock()
+
+	return nil
+}
+
+// Enable starts the browser server, it does nothing when the server is running.
+func (t *webTransport) Enable() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.server != nil {
 		return nil
 	}
+	if t.assets == nil {
+		return fmt.Errorf("前端资源尚未就绪，无法开启浏览器访问")
+	}
 
-	t.server = &http.Server{Handler: t.routes(assets)}
+	listener, err := net.Listen("tcp", t.addr)
+	if err != nil {
+		return fmt.Errorf("监听 %s 失败: %v", t.addr, err)
+	}
+
+	server := &http.Server{Handler: t.routes(t.assets)}
+	t.server = server
+	t.listener = listener
+
 	go func() {
-		if err := t.server.Serve(listener); err != nil && err != http.ErrServerClosed {
+		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			fmt.Fprintf(os.Stderr, "web access stopped: %v\n", err)
 		}
 	}()
-	fmt.Fprintf(os.Stdout, "web access is available at http://localhost:%d\n", webPort)
+	fmt.Fprintf(os.Stdout, "web access is available at http://%s\n", listener.Addr())
 
 	return nil
+}
+
+// Disable closes the browser server, the open event streams are dropped with it.
+func (t *webTransport) Disable() error {
+	t.mu.Lock()
+	server := t.server
+	t.server = nil
+	t.listener = nil
+	t.mu.Unlock()
+
+	if server == nil {
+		return nil
+	}
+
+	return server.Close()
+}
+
+// Enabled reports whether the browser server is running.
+func (t *webTransport) Enabled() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	return t.server != nil
 }
 
 // routes builds the mux of the browser server.
