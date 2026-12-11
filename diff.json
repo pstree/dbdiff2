@@ -17,7 +17,8 @@
   },
   "includeTable": [
     "test",
-    "test2"
+    "test2",
+    "big"
   ],
   "ignoreColumns": [
     "audit_date",

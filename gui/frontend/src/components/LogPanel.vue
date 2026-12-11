@@ -1,15 +1,23 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue'
+import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { LogLine } from '../../bindings/dbdiff2gui'
 
 const props = defineProps<{
   logs: LogLine[]
+  progress: string
   running: boolean
 }>()
 
 const emit = defineEmits<{ (e: 'clear'): void }>()
 
+// refreshInterval is the interval of the progress ticker, it refreshes once per second.
+const refreshInterval = 1000
+
 const body = ref<HTMLElement | null>(null)
+// shown is the progress which is bound to the ticker, it lags behind props.progress
+// so the ticker only refreshes once per second.
+const shown = ref('')
+let tickerTimer: ReturnType<typeof setInterval> | undefined
 
 watch(
   () => props.logs.length,
@@ -20,6 +28,28 @@ watch(
     }
   }
 )
+
+// show the final state at once when the run is over
+watch(
+  () => props.running,
+  (running) => {
+    if (!running) {
+      shown.value = props.progress
+    }
+  }
+)
+
+onMounted(() => {
+  tickerTimer = setInterval(() => {
+    if (props.running) {
+      shown.value = props.progress
+    }
+  }, refreshInterval)
+})
+
+onUnmounted(() => {
+  clearInterval(tickerTimer)
+})
 
 function isStat(line: string): boolean {
   return line.includes('表：')
@@ -32,6 +62,12 @@ function isStat(line: string): boolean {
       <h3>运行日志</h3>
       <span class="count">{{ logs.length }} 行</span>
       <span v-if="running" class="live"><i></i>运行中</span>
+      <div v-if="running || shown" class="ticker" :title="shown">
+        <Transition name="roll" mode="out-in">
+          <span v-if="shown" :key="shown" class="ticker-item">{{ shown }}</span>
+          <span v-else key="wait" class="ticker-item empty-item">等待进度…</span>
+        </Transition>
+      </div>
       <button class="ghost" @click="emit('clear')" :disabled="logs.length === 0">清空</button>
     </header>
 
@@ -99,6 +135,46 @@ h3 {
   50% {
     opacity: 1;
   }
+}
+
+/* 运行中的进度：只显示当前正在对比的表，每秒刷新一次 */
+.ticker {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--accent);
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+}
+
+.ticker-item {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ticker-item.empty-item {
+  color: var(--muted);
+}
+
+/* 每秒刷新时轻微上滚淡入，表示进度在走 */
+.roll-enter-active,
+.roll-leave-active {
+  transition: opacity 0.22s ease, transform 0.22s ease;
+}
+
+.roll-enter-from {
+  opacity: 0;
+  transform: translateY(7px);
+}
+
+.roll-leave-to {
+  opacity: 0;
+  transform: translateY(-7px);
 }
 
 .ghost {

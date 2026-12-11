@@ -41,6 +41,8 @@ func main() {
 		MinHeight:        660,
 		BackgroundColour: application.NewRGB(16, 19, 26),
 		URL:              "/",
+		// 默认以最大化打开，Width/Height 作为还原后的窗口尺寸
+		StartState: application.WindowStateMaximised,
 	})
 
 	if err := app.Run(); err != nil {

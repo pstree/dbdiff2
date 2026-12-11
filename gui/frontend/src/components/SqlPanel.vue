@@ -6,6 +6,8 @@ import type { IDFile, SQLFiles, TableSQL } from '../../bindings/dbdiff2gui'
 const props = defineProps<{
   sql: SQLFiles
   entry: TableSQL | null
+  // selected is the table picked in the list, it may have no sql file yet
+  selected: string
 }>()
 
 const emit = defineEmits<{ (e: 'open-dir'): void }>()
@@ -118,7 +120,8 @@ async function extractAll(): Promise<void> {
       <button class="ghost plain" @click="emit('open-dir')">打开目录</button>
     </header>
 
-    <p v-if="!tableName" class="hint">点击中间列表中的表，查看该表生成的 SQL。</p>
+    <p v-if="!selected" class="hint">点击中间列表中的表，查看该表生成的 SQL。</p>
+    <p v-else-if="!entry" class="hint">「{{ selected }}」暂无可查看的 SQL：该表没有数据差异，或仍在对比中。</p>
     <div v-else class="blocks">
       <article
         v-for="block in blocks"

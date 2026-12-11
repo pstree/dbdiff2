@@ -125,6 +125,12 @@ type TableDiff struct {
 
 	// create after all chunks is splited, or load from checkpoint
 	summaryInfo *tableSummaryInfo
+
+	// progressMu protects the fields below, they are only used by the progress log
+	progressMu       sync.Mutex
+	tableBegin       time.Time
+	checkedRows      int64
+	lastProgressTime time.Time
 }
 
 func (t *TableDiff) setConfigHash() error {
@@ -139,10 +145,14 @@ func (t *TableDiff) setConfigHash() error {
 	return nil
 }
 
+// sqlChannelSize is the buffer of the sql channel, a buffered channel keeps the
+// compare goroutines from being blocked by the sql writer.
+const sqlChannelSize = 1024
+
 // Equal tests whether two database have same data and schema.
 func (t *TableDiff) Equal(ctx context.Context, writeFixSQL func(dmlType DMLType, sql string) error) (bool, bool, error) {
 	t.adjustConfig()
-	t.sqlCh = make(chan fixSQL)
+	t.sqlCh = make(chan fixSQL, sqlChannelSize)
 
 	err := t.getTableInfo(ctx)
 	if err != nil {
@@ -273,6 +283,7 @@ func (t *TableDiff) CheckTableData(ctx context.Context) (equal bool, err error) 
 	}
 
 	t.summaryInfo = newTableSummaryInfo(int64(len(chunks)))
+	t.startProgress(len(chunks))
 
 	checkResultCh := make(chan bool, t.CheckThreadCount)
 	defer close(checkResultCh)
@@ -392,6 +403,7 @@ func (t *TableDiff) checkChunksDataEqual(ctx context.Context, filterByRand bool,
 			}
 			if chunk.State == successState || chunk.State == ignoreState {
 				resultCh <- true
+				t.logProgress()
 				continue
 			}
 			eq, err := t.checkChunkDataEqual(ctx, filterByRand, chunk)
@@ -404,10 +416,62 @@ func (t *TableDiff) checkChunksDataEqual(ctx context.Context, filterByRand bool,
 				}
 				resultCh <- eq
 			}
+			t.logProgress()
 		case <-ctx.Done():
 			return
 		}
 	}
+}
+
+// progressInterval is the min interval between two progress log lines.
+const progressInterval = 500 * time.Millisecond
+
+// formatDuration formats a duration as `0h0m1s`.
+func formatDuration(d time.Duration) string {
+	return fmt.Sprintf("%dh%dm%ds", int(d.Hours()), int(d.Minutes())%60, int(d.Seconds())%60)
+}
+
+// startProgress resets the progress of the table and logs the begin line.
+func (t *TableDiff) startProgress(totalChunks int) {
+	t.progressMu.Lock()
+	t.tableBegin = time.Now()
+	t.checkedRows = 0
+	t.lastProgressTime = time.Time{}
+	t.progressMu.Unlock()
+
+	log.Info(fmt.Sprintf("进度：%s 开始比对，共 %d 块",
+		dbutil.TableName(t.TargetTable.Schema, t.TargetTable.Table), totalChunks))
+}
+
+// addCheckedRows accumulates the rows read from the target table.
+func (t *TableDiff) addCheckedRows(rows int) {
+	t.progressMu.Lock()
+	t.checkedRows += int64(rows)
+	t.progressMu.Unlock()
+}
+
+// logProgress logs the progress of the current table, the line is throttled and it is
+// consumed by the GUI to show which table is being read and how many rows are done.
+func (t *TableDiff) logProgress() {
+	if t.summaryInfo == nil {
+		return
+	}
+
+	now := time.Now()
+	t.progressMu.Lock()
+	if now.Sub(t.lastProgressTime) < progressInterval {
+		t.progressMu.Unlock()
+		return
+	}
+	t.lastProgressTime = now
+	rows := t.checkedRows
+	begin := t.tableBegin
+	t.progressMu.Unlock()
+
+	total, success, failed, ignore := t.summaryInfo.get()
+	log.Info(fmt.Sprintf("进度：%s 已比对 %d/%d 块 共 %d 行 耗时 %s",
+		dbutil.TableName(t.TargetTable.Schema, t.TargetTable.Table),
+		success+failed+ignore, total, rows, formatDuration(time.Since(begin))))
 }
 
 func (t *TableDiff) checkChunkDataEqual(ctx context.Context, filterByRand bool, chunk *ChunkRange) (equal bool, err error) {
@@ -513,6 +577,7 @@ func (t *TableDiff) compareRows(ctx context.Context, chunk *ChunkRange) (bool, e
 	if err != nil {
 		return false, errors.Trace(err)
 	}
+	t.addCheckedRows(len(targetRows))
 
 	// judge rows have all order keys to avoid panic
 	if len(targetRows) > 0 {
@@ -585,7 +650,7 @@ func (t *TableDiff) compareRows(ctx context.Context, chunk *ChunkRange) (bool, e
 		if index1 == len(rowsData1) {
 			// all the rowsData2's data should be deleted
 			for ; index2 < len(rowsData2); index2++ {
-				t.sendFixSQL(DeleteSQL, generateDML("delete", rowsData2[index2], t.TargetTable.info))
+				t.sendFixSQL(DeleteSQL, generateDeleteDML(rowsData2[index2], t.TargetTable.info, orderKeyCols))
 				equal = false
 			}
 			break
@@ -611,7 +676,7 @@ func (t *TableDiff) compareRows(ctx context.Context, chunk *ChunkRange) (bool, e
 		switch cmp {
 		case 1:
 			// delete
-			t.sendFixSQL(DeleteSQL, generateDML("delete", rowsData2[index2], t.TargetTable.info))
+			t.sendFixSQL(DeleteSQL, generateDeleteDML(rowsData2[index2], t.TargetTable.info, orderKeyCols))
 			index2++
 		case -1:
 			// insert
@@ -619,7 +684,7 @@ func (t *TableDiff) compareRows(ctx context.Context, chunk *ChunkRange) (bool, e
 			index1++
 		case 0:
 			// update
-			t.sendFixSQL(UpdateSQL, generateUpdateDML(rowsData1[index1], t.TargetTable.info, orderKeyCols))
+			t.sendFixSQL(UpdateSQL, generateUpdateDML(rowsData1[index1], rowsData2[index2], t.TargetTable.info, orderKeyCols))
 			index1++
 			index2++
 		}
@@ -664,12 +729,12 @@ func (t *TableDiff) WriteSqls(ctx context.Context, writeFixSQL func(dmlType DMLT
 				stop = true
 			case <-ctx.Done():
 				return
-			default:
+			case <-time.After(100 * time.Millisecond):
+				// the wait is cancelled as soon as a sql arrives, so a pending sql
+				// is never delayed by the idle tick.
 				if stop {
 					return
 				}
-
-				time.Sleep(100 * time.Millisecond)
 			}
 		}
 	}()
@@ -732,16 +797,6 @@ func generateDML(tp string, data map[string]*dbutil.ColumnData, table *model.Tab
 		}
 
 		sql = fmt.Sprintf("INSERT INTO %s(%s) VALUES (%s);", dbutil.ColumnName(table.Name.O), strings.Join(colNames, ","), strings.Join(values, ","))
-	case "delete":
-		kvs := make([]string, 0, len(table.Columns))
-		for _, col := range table.Columns {
-			if col.IsGenerated() {
-				continue
-			}
-
-			kvs = append(kvs, columnCondition(col, data[col.Name.O]))
-		}
-		sql = fmt.Sprintf("DELETE FROM %s WHERE %s;", dbutil.ColumnName(table.Name.O), strings.Join(kvs, " AND "))
 	default:
 		log.Error("unknown sql type", zap.String("type", tp))
 	}
@@ -749,9 +804,48 @@ func generateDML(tp string, data map[string]*dbutil.ColumnData, table *model.Tab
 	return
 }
 
+// generateDeleteDML generates the sql which deletes the target row, the where clause
+// only uses the unique key fields so the sql stays short and index friendly.
+func generateDeleteDML(data map[string]*dbutil.ColumnData, table *model.TableInfo, orderKeyCols []*model.ColumnInfo) string {
+	conditions := make([]string, 0, len(orderKeyCols))
+	for _, col := range orderKeyCols {
+		columnData, ok := data[col.Name.O]
+		if !ok {
+			conditions = nil
+			break
+		}
+
+		conditions = append(conditions, columnCondition(col, columnData))
+	}
+
+	if len(conditions) == 0 {
+		// the table has no unique key, the row can only be located by all the columns.
+		for _, col := range table.Columns {
+			if col.IsGenerated() {
+				continue
+			}
+
+			conditions = append(conditions, columnCondition(col, data[col.Name.O]))
+		}
+	}
+
+	return fmt.Sprintf("DELETE FROM %s WHERE %s;", dbutil.ColumnName(table.Name.O), strings.Join(conditions, " AND "))
+}
+
+// columnDataEqual reports whether the two column values are the same, the value
+// is compared by its text representation which is what the select returns.
+func columnDataEqual(left, right *dbutil.ColumnData) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+
+	return left.IsNull == right.IsNull && string(left.Data) == string(right.Data)
+}
+
 // generateUpdateDML generates the sql which updates the target row by the source row,
-// the where clause only uses the index fields because the other columns are different.
-func generateUpdateDML(data map[string]*dbutil.ColumnData, table *model.TableInfo, orderKeyCols []*model.ColumnInfo) (sql string) {
+// only the columns whose values are different are set, so the unchanged columns are
+// not overwritten by the fix sql. The where clause only uses the index fields.
+func generateUpdateDML(source, target map[string]*dbutil.ColumnData, table *model.TableInfo, orderKeyCols []*model.ColumnInfo) (sql string) {
 	keyColumns := make(map[string]struct{}, len(orderKeyCols))
 	for _, col := range orderKeyCols {
 		keyColumns[col.Name.O] = struct{}{}
@@ -764,7 +858,7 @@ func generateUpdateDML(data map[string]*dbutil.ColumnData, table *model.TableInf
 			continue
 		}
 
-		columnData, ok := data[col.Name.O]
+		columnData, ok := source[col.Name.O]
 		if !ok {
 			continue
 		}
@@ -774,13 +868,17 @@ func generateUpdateDML(data map[string]*dbutil.ColumnData, table *model.TableInf
 			continue
 		}
 
+		if columnDataEqual(columnData, target[col.Name.O]) {
+			continue
+		}
+
 		setClauses = append(setClauses, fmt.Sprintf("%s = %s", dbutil.ColumnName(col.Name.O), columnValue(col, columnData)))
 	}
 
 	if len(setClauses) == 0 || len(whereClauses) == 0 {
 		// can't generate a valid update sql, use insert instead to make sure the data can be fixed.
 		log.Warn("can't generate update sql, use insert sql instead", zap.String("table", dbutil.ColumnName(table.Name.O)))
-		return generateDML("insert", data, table)
+		return generateDML("insert", source, table)
 	}
 
 	return fmt.Sprintf("UPDATE %s SET %s WHERE %s;", dbutil.ColumnName(table.Name.O), strings.Join(setClauses, ", "), strings.Join(whereClauses, " AND "))
