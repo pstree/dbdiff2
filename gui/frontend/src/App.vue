@@ -71,6 +71,9 @@ const logs = ref<LogLine[]>([])
 // progress is the current table progress, it is only shown in the ticker of the log panel
 const progress = ref('')
 const stats = ref<TableStat[]>([])
+// comparedTables records the tables which already have a compare result, the
+// rows taken from the config are shown as pending with a dash instead of numbers.
+const comparedTables = ref<string[]>([])
 const sql = ref<SQLFiles>({ outDir: '', tables: [] })
 const selectedTable = ref('')
 const running = ref(false)
@@ -102,6 +105,32 @@ const lastRun = ref<{ exitCode: number; cost: string } | null>(null)
 // normalizeTable strips the backticks of `db`.`table`, the sql files are named by the plain name.
 function normalizeTable(name: string): string {
   return name.replace(/`/g, '')
+}
+
+// fillPendingTables shows the tables of the config before the first run, the
+// rows carry no result yet and are rendered with a dash.
+function fillPendingTables(names: string[]): void {
+  if (stats.value.length > 0) {
+    return
+  }
+
+  stats.value = names
+    .map((name) => name.trim())
+    .filter((name) => name.length > 0)
+    .map((name) => ({ table: name, insert: 0, update: 0, delete: 0, cost: '' }))
+}
+
+// markCompared records that the table has a real compare result now.
+function markCompared(name: string): void {
+  const key = normalizeTable(name)
+  if (!comparedTables.value.includes(key)) {
+    comparedTables.value.push(key)
+  }
+}
+
+// hasResult reports whether the row of the table shows numbers instead of a dash.
+function hasResult(name: string): boolean {
+  return comparedTables.value.includes(normalizeTable(name))
 }
 
 const selectedSQL = computed(() => {
@@ -230,6 +259,7 @@ function applyConfig(cfg: DiffConfig): void {
   advanced.threadCount = cfg['check-thread-count'] || 8
   advanced.useChecksum = cfg['use-checksum'] ?? true
   advanced.useCheckpoint = cfg['use-checkpoint'] ?? true
+  fillPendingTables(cfg.includeTable || [])
 }
 
 // progressText returns the progress part of a log line, the line is logged by the
@@ -347,6 +377,7 @@ async function run(): Promise<void> {
   logs.value = []
   progress.value = ''
   stats.value = []
+  comparedTables.value = []
   sql.value = { outDir: '', tables: [] }
   selectedTable.value = ''
   lastRun.value = null
@@ -355,6 +386,7 @@ async function run(): Promise<void> {
     const result: RunResult | null = await ConfigService.RunDiff(collectConfig())
     if (result) {
       stats.value = result.tables || []
+      comparedTables.value = (result.tables || []).map((item) => normalizeTable(item.table))
       sql.value = result.sql
       pickDefaultTable(stats.value)
       lastRun.value = { exitCode: result.exitCode, cost: result.cost }
@@ -400,6 +432,7 @@ async function recompare(item: TableStat): Promise<void> {
       stats.value.push(stat)
     }
     selectedTable.value = stat.table
+    markCompared(stat.table)
     await refreshSQL()
     flash(`已重新对比：${normalizeTable(stat.table)}`)
   } catch (err) {
@@ -688,7 +721,7 @@ onMounted(async () => {
             <span class="list-count">{{ stats.length }} 张</span>
             <button
               class="list-action"
-              :disabled="extractingIDs || running || reRunning !== ''"
+              :disabled="extractingIDs || running || reRunning !== '' || comparedTables.length === 0"
               title="把所有表的新增/修改/删除主键 id 汇总写入 *_ids.sql"
               @click="extractAllIDs"
             >
@@ -710,11 +743,14 @@ onMounted(async () => {
             >
               <span class="row-name">{{ item.table }}</span>
               <span class="row-nums">
-                <b class="insert">+{{ item.insert }}</b>
-                <b class="update">~{{ item.update }}</b>
-                <b class="delete">-{{ item.delete }}</b>
+                <template v-if="hasResult(item.table)">
+                  <b class="insert">+{{ item.insert }}</b>
+                  <b class="update">~{{ item.update }}</b>
+                  <b class="delete">-{{ item.delete }}</b>
+                </template>
+                <b v-else class="pending" title="尚未对比">—</b>
               </span>
-              <span class="row-cost">{{ item.cost }}</span>
+              <span class="row-cost">{{ hasResult(item.table) ? item.cost : '—' }}</span>
               <button
                 type="button"
                 class="row-retry"
@@ -1273,6 +1309,11 @@ h4 {
 
 .row-nums .delete {
   color: var(--danger);
+}
+
+/* 还没对比过的表：数字位置显示一个破折号 */
+.row-nums .pending {
+  color: var(--muted);
 }
 
 .row-cost {
