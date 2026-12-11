@@ -605,7 +605,13 @@ func (s *ConfigService) buildCLI() (string, error) {
 	}
 
 	pr, pw := io.Pipe()
-	cmd := exec.Command("go", "build", "-ldflags=-checklinkname=0", "-o", s.binPath, "./sync_diff_inspector/")
+	args := []string{"build"}
+	// Go 1.23+ 的链接器才支持 -checklinkname，旧版本加上会报 "flag provided but not defined"
+	if goSupportsChecklinkname(s.sourceRoot) {
+		args = append(args, "-ldflags=-checklinkname=0")
+	}
+	args = append(args, "-o", s.binPath, "./sync_diff_inspector/")
+	cmd := exec.Command("go", args...)
 	cmd.Dir = s.sourceRoot
 	cmd.Stdout = pw
 	cmd.Stderr = pw
@@ -624,6 +630,36 @@ func (s *ConfigService) buildCLI() (string, error) {
 	_ = pw.Close()
 
 	return s.binPath, nil
+}
+
+// goSupportsChecklinkname reports whether the local Go linker accepts -checklinkname (Go 1.23+).
+// The old tidb dependency needs the linkname check disabled on those versions, while older
+// toolchains reject the flag outright.
+func goSupportsChecklinkname(dir string) bool {
+	cmd := exec.Command("go", "env", "GOVERSION")
+	// 在同一个模块目录下探测，保证与后续 go build 使用的工具链一致
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	ver := strings.TrimPrefix(strings.TrimSpace(string(out)), "go")
+	parts := strings.SplitN(ver, ".", 3)
+	if len(parts) < 2 {
+		return false
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return false
+	}
+	if major > 1 {
+		return true
+	}
+	minor, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return false
+	}
+	return minor >= 23
 }
 
 // scanLines reads the output line by line and sends it to the frontend.
