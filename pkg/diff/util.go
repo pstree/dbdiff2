@@ -17,12 +17,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/pingcap/log"
 	"github.com/pingcap/parser/model"
 	"github.com/pingcap/tidb-tools/pkg/dbutil"
-	"github.com/pingcap/tidb-tools/pkg/utils"
 	"github.com/pingcap/tidb/types"
-	"go.uber.org/zap"
 )
 
 func equalStrings(str1, str2 []string) bool {
@@ -35,53 +32,6 @@ func equalStrings(str1, str2 []string) bool {
 		}
 	}
 	return true
-}
-
-func ignoreColumns(tableInfo *model.TableInfo, columns []string) *model.TableInfo {
-	if len(columns) == 0 {
-		return tableInfo
-	}
-
-	removeColMap := utils.SliceToMap(columns)
-	for i := 0; i < len(tableInfo.Indices); i++ {
-		index := tableInfo.Indices[i]
-		for j := 0; j < len(index.Columns); j++ {
-			col := index.Columns[j]
-			if _, ok := removeColMap[col.Name.O]; ok {
-				tableInfo.Indices = append(tableInfo.Indices[:i], tableInfo.Indices[i+1:]...)
-				i--
-				break
-			}
-		}
-	}
-
-	for j := 0; j < len(tableInfo.Columns); j++ {
-		col := tableInfo.Columns[j]
-		if _, ok := removeColMap[col.Name.O]; ok {
-			tableInfo.Columns = append(tableInfo.Columns[:j], tableInfo.Columns[j+1:]...)
-			j--
-		}
-	}
-
-	// calculate column offset
-	colMap := make(map[string]int, len(tableInfo.Columns))
-	for i, col := range tableInfo.Columns {
-		col.Offset = i
-		colMap[col.Name.O] = i
-	}
-
-	for _, index := range tableInfo.Indices {
-		for _, col := range index.Columns {
-			offset, ok := colMap[col.Name.O]
-			if !ok {
-				// this should never happened
-				log.Fatal("column not exists", zap.String("column", col.Name.O))
-			}
-			col.Offset = offset
-		}
-	}
-
-	return tableInfo
 }
 
 func getColumnsFromIndex(index *model.IndexInfo, tableInfo *model.TableInfo) []*model.ColumnInfo {

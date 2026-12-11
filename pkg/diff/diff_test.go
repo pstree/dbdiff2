@@ -57,7 +57,7 @@ func (*testDiffSuite) TestGenerateSQLs(c *C) {
 	c.Assert(keyCols, HasLen, 2)
 
 	replaceSQL := generateDML("insert", rowsData, tableInfo)
-	deleteSQL := generateDeleteDML(rowsData, tableInfo, keyCols)
+	deleteSQL := generateDeleteDML(rowsData, tableInfo, keyCols, nil)
 	c.Assert(replaceSQL, Equals, "INSERT INTO `atest`(`id`,`name`,`birthday`,`update_time`,`money`) VALUES (1,'xxx','2018-01-01 00:00:00','10:10:10',11.1111);")
 	c.Assert(deleteSQL, Equals, "DELETE FROM `atest` WHERE `id` = 1 AND `name` = 'xxx';")
 
@@ -67,27 +67,27 @@ func (*testDiffSuite) TestGenerateSQLs(c *C) {
 	c.Assert(err, IsNil)
 	_, keyCols2 := dbutil.SelectUniqueOrderKey(tableInfo2)
 	replaceSQL = generateDML("insert", rowsData, tableInfo2)
-	deleteSQL = generateDeleteDML(rowsData, tableInfo2, keyCols2)
+	deleteSQL = generateDeleteDML(rowsData, tableInfo2, keyCols2, nil)
 	c.Assert(replaceSQL, Equals, "INSERT INTO `atest`(`id`,`name`,`birthday`,`update_time`,`money`) VALUES (1,'xxx','2018-01-01 00:00:00','10:10:10',11.1111);")
 	c.Assert(deleteSQL, Equals, "DELETE FROM `atest` WHERE `id` = 1 AND `name` = 'xxx';")
 
 	// test value is nil
 	rowsData["name"] = &dbutil.ColumnData{Data: []byte(""), IsNull: true}
 	replaceSQL = generateDML("insert", rowsData, tableInfo)
-	deleteSQL = generateDeleteDML(rowsData, tableInfo, keyCols)
+	deleteSQL = generateDeleteDML(rowsData, tableInfo, keyCols, nil)
 	c.Assert(replaceSQL, Equals, "INSERT INTO `atest`(`id`,`name`,`birthday`,`update_time`,`money`) VALUES (1,NULL,'2018-01-01 00:00:00','10:10:10',11.1111);")
 	c.Assert(deleteSQL, Equals, "DELETE FROM `atest` WHERE `id` = 1 AND `name` is NULL;")
 
 	rowsData["id"] = &dbutil.ColumnData{Data: []byte(""), IsNull: true}
 	replaceSQL = generateDML("insert", rowsData, tableInfo)
-	deleteSQL = generateDeleteDML(rowsData, tableInfo, keyCols)
+	deleteSQL = generateDeleteDML(rowsData, tableInfo, keyCols, nil)
 	c.Assert(replaceSQL, Equals, "INSERT INTO `atest`(`id`,`name`,`birthday`,`update_time`,`money`) VALUES (NULL,NULL,'2018-01-01 00:00:00','10:10:10',11.1111);")
 	c.Assert(deleteSQL, Equals, "DELETE FROM `atest` WHERE `id` is NULL AND `name` is NULL;")
 
 	// test value with "'"
 	rowsData["name"] = &dbutil.ColumnData{Data: []byte("a'a"), IsNull: false}
 	replaceSQL = generateDML("insert", rowsData, tableInfo)
-	deleteSQL = generateDeleteDML(rowsData, tableInfo, keyCols)
+	deleteSQL = generateDeleteDML(rowsData, tableInfo, keyCols, nil)
 	c.Assert(replaceSQL, Equals, "INSERT INTO `atest`(`id`,`name`,`birthday`,`update_time`,`money`) VALUES (NULL,'a\\'a','2018-01-01 00:00:00','10:10:10',11.1111);")
 	c.Assert(deleteSQL, Equals, "DELETE FROM `atest` WHERE `id` is NULL AND `name` = 'a\\'a';")
 }
@@ -118,19 +118,62 @@ func (*testDiffSuite) TestGenerateUpdateDML(c *C) {
 	}
 
 	// only the different column is set
-	c.Assert(generateUpdateDML(source, target, tableInfo, orderKeyCols), Equals, "UPDATE `atest` SET `money` = 11.11 WHERE `id` = 1;")
+	c.Assert(generateUpdateDML(source, target, tableInfo, orderKeyCols, nil), Equals, "UPDATE `atest` SET `money` = 11.11 WHERE `id` = 1;")
 
 	// the column which is NULL in the target is set as well
 	target["name"] = &dbutil.ColumnData{IsNull: true}
-	c.Assert(generateUpdateDML(source, target, tableInfo, orderKeyCols), Equals, "UPDATE `atest` SET `name` = 'xxx', `money` = 11.11 WHERE `id` = 1;")
+	c.Assert(generateUpdateDML(source, target, tableInfo, orderKeyCols, nil), Equals, "UPDATE `atest` SET `name` = 'xxx', `money` = 11.11 WHERE `id` = 1;")
 
 	// the column which is NULL in both sides is ignored
 	source["name"] = &dbutil.ColumnData{IsNull: true}
-	c.Assert(generateUpdateDML(source, target, tableInfo, orderKeyCols), Equals, "UPDATE `atest` SET `money` = 11.11 WHERE `id` = 1;")
+	c.Assert(generateUpdateDML(source, target, tableInfo, orderKeyCols, nil), Equals, "UPDATE `atest` SET `money` = 11.11 WHERE `id` = 1;")
 
 	// the value of the source is NULL
 	source["money"] = &dbutil.ColumnData{IsNull: true}
-	c.Assert(generateUpdateDML(source, target, tableInfo, orderKeyCols), Equals, "UPDATE `atest` SET `money` = NULL WHERE `id` = 1;")
+	c.Assert(generateUpdateDML(source, target, tableInfo, orderKeyCols, nil), Equals, "UPDATE `atest` SET `money` = NULL WHERE `id` = 1;")
+}
+
+func (*testDiffSuite) TestIgnoredColumns(c *C) {
+	createTableSQL := "CREATE TABLE `diff_test`.`atest` (`id` int(24), `name` varchar(24), `remark` varchar(24), primary key(`id`))"
+	tableInfo, err := dbutil.GetTableInfoBySQL(createTableSQL, "")
+	c.Assert(err, IsNil)
+
+	orderKeyCols := tableInfo.Columns[:0:0]
+	for _, col := range tableInfo.Columns {
+		if col.Name.O == "id" {
+			orderKeyCols = append(orderKeyCols, col)
+		}
+	}
+
+	source := map[string]*dbutil.ColumnData{
+		"id":     {Data: []byte("1")},
+		"name":   {Data: []byte("xxx")},
+		"remark": {Data: []byte("from source")},
+	}
+	target := map[string]*dbutil.ColumnData{
+		"id":     {Data: []byte("1")},
+		"name":   {Data: []byte("xxx")},
+		"remark": {Data: []byte("from target")},
+	}
+
+	td := &TableDiff{IgnoreColumns: []string{"remark"}}
+	td.buildIgnoreColumnSet()
+	c.Assert(td.isIgnoredColumn("remark"), Equals, true)
+
+	// the ignored column do not make the rows different
+	equal, cmp, err := td.compareData(source, target, orderKeyCols)
+	c.Assert(err, IsNil)
+	c.Assert(equal, Equals, true)
+	c.Assert(cmp, Equals, int32(0))
+
+	// the insert sql still contains the ignored column
+	c.Assert(generateDML("insert", source, tableInfo), Equals,
+		"INSERT INTO `atest`(`id`,`name`,`remark`) VALUES (1,'xxx','from source');")
+
+	// the ignored column is not set by the update sql
+	source["name"] = &dbutil.ColumnData{Data: []byte("yyy")}
+	c.Assert(generateUpdateDML(source, target, tableInfo, orderKeyCols, td.ignoreColumnSet), Equals,
+		"UPDATE `atest` SET `name` = 'yyy' WHERE `id` = 1;")
 }
 
 func (t *testDiffSuite) TestDiff(c *C) {

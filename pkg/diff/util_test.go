@@ -23,30 +23,6 @@ var _ = Suite(&testUtilSuite{})
 
 type testUtilSuite struct{}
 
-func (s *testUtilSuite) TestIgnoreColumns(c *C) {
-	createTableSQL1 := "CREATE TABLE `test`.`atest` (`a` int, `b` int, `c` int, `d` int, primary key(`a`))"
-	tableInfo1, err := dbutil.GetTableInfoBySQL(createTableSQL1, "")
-	c.Assert(err, IsNil)
-	tbInfo := ignoreColumns(tableInfo1, []string{"a"})
-	c.Assert(tbInfo.Columns, HasLen, 3)
-	c.Assert(tbInfo.Indices, HasLen, 0)
-	c.Assert(tbInfo.Columns[2].Offset, Equals, 2)
-
-	createTableSQL2 := "CREATE TABLE `test`.`atest` (`a` int, `b` int, `c` int, `d` int, primary key(`a`), index idx(`b`, `c`))"
-	tableInfo2, err := dbutil.GetTableInfoBySQL(createTableSQL2, "")
-	c.Assert(err, IsNil)
-	tbInfo = ignoreColumns(tableInfo2, []string{"a", "b"})
-	c.Assert(tbInfo.Columns, HasLen, 2)
-	c.Assert(tbInfo.Indices, HasLen, 0)
-
-	createTableSQL3 := "CREATE TABLE `test`.`atest` (`a` int, `b` int, `c` int, `d` int, primary key(`a`), index idx(`b`, `c`))"
-	tableInfo3, err := dbutil.GetTableInfoBySQL(createTableSQL3, "")
-	c.Assert(err, IsNil)
-	tbInfo = ignoreColumns(tableInfo3, []string{"b", "c"})
-	c.Assert(tbInfo.Columns, HasLen, 2)
-	c.Assert(tbInfo.Indices, HasLen, 1)
-}
-
 func (s *testUtilSuite) TestRowContainsCols(c *C) {
 	row := map[string]*dbutil.ColumnData{
 		"a": nil,

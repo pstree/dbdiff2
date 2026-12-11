@@ -126,6 +126,10 @@ type TableDiff struct {
 	// create after all chunks is splited, or load from checkpoint
 	summaryInfo *tableSummaryInfo
 
+	// ignoreColumnSet is the set of the columns which are skipped when comparing rows,
+	// the columns are still selected so the insert sql can contain all the columns
+	ignoreColumnSet map[string]struct{} `json:"-"`
+
 	// progressMu protects the fields below, they are only used by the progress log
 	progressMu       sync.Mutex
 	tableBegin       time.Time
@@ -238,17 +242,44 @@ func (t *TableDiff) getTableInfo(ctx context.Context) error {
 	if err != nil {
 		return errors.Trace(err)
 	}
-	t.TargetTable.info = ignoreColumns(tableInfo, t.IgnoreColumns)
+	t.TargetTable.info = tableInfo
 
 	for _, sourceTable := range t.SourceTables {
 		tableInfo, err := dbutil.GetTableInfo(ctx, sourceTable.Conn, sourceTable.Schema, sourceTable.Table, sourceTable.SQLMode)
 		if err != nil {
 			return errors.Trace(err)
 		}
-		sourceTable.info = ignoreColumns(tableInfo, t.IgnoreColumns)
+		sourceTable.info = tableInfo
 	}
 
+	t.buildIgnoreColumnSet()
+
 	return nil
+}
+
+// buildIgnoreColumnSet builds the set of the columns which are ignored when comparing
+// the rows. The columns are kept in the table info so the generated insert sql can
+// contain all the columns of the table.
+func (t *TableDiff) buildIgnoreColumnSet() {
+	if len(t.IgnoreColumns) == 0 {
+		t.ignoreColumnSet = nil
+		return
+	}
+
+	set := make(map[string]struct{}, len(t.IgnoreColumns))
+	for _, column := range t.IgnoreColumns {
+		set[column] = struct{}{}
+	}
+	t.ignoreColumnSet = set
+}
+
+func (t *TableDiff) isIgnoredColumn(column string) bool {
+	if len(t.ignoreColumnSet) == 0 {
+		return false
+	}
+
+	_, ok := t.ignoreColumnSet[column]
+	return ok
 }
 
 // CheckTableData checks table's data
@@ -650,7 +681,7 @@ func (t *TableDiff) compareRows(ctx context.Context, chunk *ChunkRange) (bool, e
 		if index1 == len(rowsData1) {
 			// all the rowsData2's data should be deleted
 			for ; index2 < len(rowsData2); index2++ {
-				t.sendFixSQL(DeleteSQL, generateDeleteDML(rowsData2[index2], t.TargetTable.info, orderKeyCols))
+				t.sendFixSQL(DeleteSQL, generateDeleteDML(rowsData2[index2], t.TargetTable.info, orderKeyCols, t.ignoreColumnSet))
 				equal = false
 			}
 			break
@@ -663,7 +694,7 @@ func (t *TableDiff) compareRows(ctx context.Context, chunk *ChunkRange) (bool, e
 			}
 			break
 		}
-		eq, cmp, err := compareData(rowsData1[index1], rowsData2[index2], orderKeyCols)
+		eq, cmp, err := t.compareData(rowsData1[index1], rowsData2[index2], orderKeyCols)
 		if err != nil {
 			return false, errors.Trace(err)
 		}
@@ -676,7 +707,7 @@ func (t *TableDiff) compareRows(ctx context.Context, chunk *ChunkRange) (bool, e
 		switch cmp {
 		case 1:
 			// delete
-			t.sendFixSQL(DeleteSQL, generateDeleteDML(rowsData2[index2], t.TargetTable.info, orderKeyCols))
+			t.sendFixSQL(DeleteSQL, generateDeleteDML(rowsData2[index2], t.TargetTable.info, orderKeyCols, t.ignoreColumnSet))
 			index2++
 		case -1:
 			// insert
@@ -684,7 +715,7 @@ func (t *TableDiff) compareRows(ctx context.Context, chunk *ChunkRange) (bool, e
 			index1++
 		case 0:
 			// update
-			t.sendFixSQL(UpdateSQL, generateUpdateDML(rowsData1[index1], rowsData2[index2], t.TargetTable.info, orderKeyCols))
+			t.sendFixSQL(UpdateSQL, generateUpdateDML(rowsData1[index1], rowsData2[index2], t.TargetTable.info, orderKeyCols, t.ignoreColumnSet))
 			index1++
 			index2++
 		}
@@ -806,7 +837,7 @@ func generateDML(tp string, data map[string]*dbutil.ColumnData, table *model.Tab
 
 // generateDeleteDML generates the sql which deletes the target row, the where clause
 // only uses the unique key fields so the sql stays short and index friendly.
-func generateDeleteDML(data map[string]*dbutil.ColumnData, table *model.TableInfo, orderKeyCols []*model.ColumnInfo) string {
+func generateDeleteDML(data map[string]*dbutil.ColumnData, table *model.TableInfo, orderKeyCols []*model.ColumnInfo, ignored map[string]struct{}) string {
 	conditions := make([]string, 0, len(orderKeyCols))
 	for _, col := range orderKeyCols {
 		columnData, ok := data[col.Name.O]
@@ -819,9 +850,13 @@ func generateDeleteDML(data map[string]*dbutil.ColumnData, table *model.TableInf
 	}
 
 	if len(conditions) == 0 {
-		// the table has no unique key, the row can only be located by all the columns.
+		// the table has no unique key, the row can only be located by all the columns
+		// which are compared.
 		for _, col := range table.Columns {
 			if col.IsGenerated() {
+				continue
+			}
+			if _, ok := ignored[col.Name.O]; ok {
 				continue
 			}
 
@@ -844,8 +879,9 @@ func columnDataEqual(left, right *dbutil.ColumnData) bool {
 
 // generateUpdateDML generates the sql which updates the target row by the source row,
 // only the columns whose values are different are set, so the unchanged columns are
-// not overwritten by the fix sql. The where clause only uses the index fields.
-func generateUpdateDML(source, target map[string]*dbutil.ColumnData, table *model.TableInfo, orderKeyCols []*model.ColumnInfo) (sql string) {
+// not overwritten by the fix sql. The where clause only uses the index fields, and the
+// ignored columns are never set because they are not compared.
+func generateUpdateDML(source, target map[string]*dbutil.ColumnData, table *model.TableInfo, orderKeyCols []*model.ColumnInfo, ignored map[string]struct{}) (sql string) {
 	keyColumns := make(map[string]struct{}, len(orderKeyCols))
 	for _, col := range orderKeyCols {
 		keyColumns[col.Name.O] = struct{}{}
@@ -865,6 +901,10 @@ func generateUpdateDML(source, target map[string]*dbutil.ColumnData, table *mode
 
 		if _, ok := keyColumns[col.Name.O]; ok {
 			whereClauses = append(whereClauses, columnCondition(col, columnData))
+			continue
+		}
+
+		if _, ok := ignored[col.Name.O]; ok {
 			continue
 		}
 
@@ -910,7 +950,7 @@ func columnCondition(col *model.ColumnInfo, data *dbutil.ColumnData) string {
 	return fmt.Sprintf("%s = %s", dbutil.ColumnName(col.Name.O), string(data.Data))
 }
 
-func compareData(map1, map2 map[string]*dbutil.ColumnData, orderKeyCols []*model.ColumnInfo) (equal bool, cmp int32, err error) {
+func (t *TableDiff) compareData(map1, map2 map[string]*dbutil.ColumnData, orderKeyCols []*model.ColumnInfo) (equal bool, cmp int32, err error) {
 	var (
 		data1, data2 *dbutil.ColumnData
 		key          string
@@ -936,6 +976,9 @@ func compareData(map1, map2 map[string]*dbutil.ColumnData, orderKeyCols []*model
 	for key, data1 = range map1 {
 		if data2, ok = map2[key]; !ok {
 			return false, 0, errors.Errorf("don't have key %s", key)
+		}
+		if t.isIgnoredColumn(key) {
+			continue
 		}
 		if (string(data1.Data) == string(data2.Data)) && (data1.IsNull == data2.IsNull) {
 			continue
