@@ -65,6 +65,8 @@ const includeText = ref('')
 const ignoreText = ref('')
 
 const info = ref<AppInfo | null>(null)
+// webOn is the status of the browser access, it is off when the app starts.
+const webOn = ref(false)
 const logs = ref<LogLine[]>([])
 // progress is the current table progress, it is only shown in the ticker of the log panel
 const progress = ref('')
@@ -287,6 +289,17 @@ function appendLog(line: LogLine): void {
 async function refreshInfo(): Promise<void> {
   try {
     info.value = await ConfigService.Info()
+    webOn.value = await ConfigService.WebStatus()
+  } catch (err) {
+    flash(errorText(err), 'error')
+  }
+}
+
+// toggleWeb switches the browser access which is served on port 18066.
+async function toggleWeb(): Promise<void> {
+  try {
+    webOn.value = await ConfigService.ToggleWeb()
+    flash(webOn.value ? '浏览器访问已开启：http://localhost:18066' : '浏览器访问已关闭')
   } catch (err) {
     flash(errorText(err), 'error')
   }
@@ -496,6 +509,24 @@ onMounted(async () => {
         <span class="config-path" :title="info?.configPath || ''">{{ info?.configPath || '' }}</span>
 
         <div class="topbar-actions">
+          <button
+            class="ghost web-toggle"
+            :class="{ ok: webOn }"
+            :title="webOn ? '浏览器访问：http://localhost:18066' : '开启浏览器访问（默认关闭）'"
+            @click="toggleWeb"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.7"
+              stroke-linecap="round"
+            >
+              <circle cx="12" cy="12" r="8.4" />
+              <path d="M3.6 12h16.8M12 3.6c2.2 2.4 3.4 5.3 3.4 8.4s-1.2 6-3.4 8.4c-2.2-2.4-3.4-5.3-3.4-8.4s1.2-6 3.4-8.4z" />
+            </svg>
+            {{ webOn ? 'Web 开启' : 'Web 访问' }}
+          </button>
           <button
             class="ghost theme-toggle"
             :title="theme === 'dark' ? '切换到白天模式' : '切换到黑夜模式'"
@@ -873,6 +904,27 @@ h1 {
   width: 14px;
   height: 14px;
   flex: none;
+}
+
+/* 浏览器访问开关：默认关闭是灰色，开启后与已就绪同色 */
+.topbar-actions .web-toggle {
+  min-width: 90px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.web-toggle svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.web-toggle.ok {
+  color: var(--ok);
+  border-color: rgba(47, 191, 113, 0.35);
+  background: rgba(47, 191, 113, 0.08);
 }
 
 .layout {

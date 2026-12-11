@@ -134,6 +134,21 @@ export function Stop(): $CancellablePromise<void> {
     return $Call.ByID(2668580059);
 }
 
+/**
+ * ToggleWeb switches the browser access and returns the new status, the access
+ * is off by default and is never restored on startup.
+ */
+export function ToggleWeb(): $CancellablePromise<boolean> {
+    return $Call.ByID(255678055);
+}
+
+/**
+ * WebStatus reports whether the browser access is on.
+ */
+export function WebStatus(): $CancellablePromise<boolean> {
+    return $Call.ByID(2291652861);
+}
+
 // Private type creation functions
 const $$createType0 = $models.AppInfo.createFrom;
 const $$createType1 = $Create.Nullable($$createType0);
