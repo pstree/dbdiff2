@@ -9,6 +9,10 @@ import { Create as $Create } from "@wailsio/runtime";
  * AppInfo describes the paths which are used by the application.
  */
 export class AppInfo {
+    /**
+     * ProjectRoot is the directory of the executable, diff.json, the sql files and
+     * the log file live next to it.
+     */
     "projectRoot": string;
     "configPath": string;
     "cliPath": string;
@@ -559,4 +563,3 @@ const $$createType5 = SQLFiles.createFrom;
 const $$createType6 = TableSQL.createFrom;
 const $$createType7 = $Create.Array($$createType6);
 const $$createType8 = SQLPreview.createFrom;
-const $$createType9 = IDSummary.createFrom;

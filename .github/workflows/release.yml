@@ -2,12 +2,16 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [master, main]
   workflow_dispatch:
 
 permissions:
   contents: write
+
+# 同一时间只跑一个发布，避免并发写出同一个 release
+concurrency:
+  group: release-assets
+  cancel-in-progress: false
 
 jobs:
   cli:
@@ -53,16 +57,34 @@ jobs:
     name: Publish release
     needs: cli
     runs-on: ubuntu-latest
-    # 手动触发时只验证构建，只有打 tag 才发布
-    if: startsWith(github.ref, 'refs/tags/')
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
 
-      - uses: softprops/action-gh-release@v2
+      # 取 GitHub 上第一个（最近创建）的正式 release，没有则跳过上传
+      - name: Find the first release
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release list --limit 1 --exclude-drafts --order desc \
+            --json tagName --jq '.[0].tagName // ""')
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          if [ -z "$tag" ]; then
+            echo "::notice::仓库还没有 release，本次只构建不上传"
+          else
+            echo "::notice::将替换 release ${tag} 的安装包"
+          fi
+
+      # 只更新已有的 release，不新建；同名 asset 会被覆盖，release 正文保持不变
+      - name: Replace the assets of the first release
+        if: steps.target.outputs.tag != ''
+        uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.target.outputs.tag }}
           files: artifacts/*
-          generate_release_notes: true
+          overwrite_files: true
+          generate_release_notes: false
           fail_on_unmatched_files: true

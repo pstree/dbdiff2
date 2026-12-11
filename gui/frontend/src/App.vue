@@ -445,12 +445,20 @@ function openOutDir(): void {
   ConfigService.OpenOutDir(config.outDir)
 }
 
+// onFocus refreshes the paths so a sdi compiled outside of the gui is detected
+// as soon as the window gets the focus back.
+function onFocus(): void {
+  void refreshInfo()
+}
+
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('focus', onFocus)
 })
 
 onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
+  window.addEventListener('focus', onFocus)
   Events.On('diff:log', (event: { data: LogLine }) => appendLog(event.data))
 
   await refreshInfo()
@@ -478,7 +486,13 @@ onMounted(async () => {
 
       <div class="topbar-right">
         <span class="pill" :class="statusKind"><i></i>{{ statusText }}</span>
-        <span class="pill" :class="{ ok: info?.cliExists }">{{ info?.cliExists ? ' 已就绪' : 'CLI 未编译' }}</span>
+        <span
+          class="pill"
+          :class="{ ok: info?.cliExists }"
+          :title="info?.cliExists ? `对比程序：${info?.cliPath}` : `未找到 ${info?.cliPath || 'sdi'}，可在配置面板中重新编译`"
+        >
+          {{ info?.cliExists ? ' 已就绪' : 'CLI 未编译' }}
+        </span>
         <span class="config-path" :title="info?.configPath || ''">{{ info?.configPath || '' }}</span>
 
         <div class="topbar-actions">
@@ -511,7 +525,7 @@ onMounted(async () => {
             >
               <path d="M20.6 15.1A8.6 8.6 0 0 1 8.9 3.4a8.6 8.6 0 1 0 11.7 11.7z" />
             </svg>
-            {{ theme === 'dark' ?  '黑夜' : '白天' }}
+            {{ theme === 'dark' ? '白天' : '黑夜' }}
           </button>
           <button class="ghost" @click="openConfig">{{ showConfig ? '关闭配置' : '配置' }}</button>
           <button class="primary" @click="run" :disabled="running || reRunning !== ''">{{ running ? '对比中…' : '开始对比' }}</button>
@@ -704,7 +718,7 @@ onMounted(async () => {
     <footer class="statusbar">
       <span v-if="message" class="message" :class="messageType">{{ message }}</span>
       <span v-else class="hint">配置会写入 {{ info?.configPath || 'diff.json' }}，对比结果写入 {{ config.outDir || 'sql' }} 目录</span>
-      <span class="root" :title="info?.projectRoot || ''">项目：{{ info?.projectRoot || '-' }}</span>
+      <span class="root" :title="info?.projectRoot || ''">目录：{{ info?.projectRoot || '-' }}</span>
     </footer>
   </div>
 </template>

@@ -24,6 +24,8 @@ func main() {
 		Services: []application.Service{
 			application.NewService(service),
 		},
+		// 同一个前端与 IPC 也通过 http 提供，浏览器可以访问 18066 端口
+		Transport: newWebTransport(service.hub),
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
 		},

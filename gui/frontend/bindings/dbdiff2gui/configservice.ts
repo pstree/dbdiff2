@@ -28,6 +28,16 @@ export function BuildCLI(): $CancellablePromise<$models.AppInfo | null> {
 }
 
 /**
+ * ExtractAllIDs extracts the ids of every table in the sql directory, the
+ * generated `<table>_<type>_ids.sql` files are written next to the sql files.
+ */
+export function ExtractAllIDs(outDir: string): $CancellablePromise<$models.IDSummary | null> {
+    return $Call.ByID(2191128199, outDir).then(($result: any) => {
+        return $$createType3($result);
+    });
+}
+
+/**
  * ExtractIDs extracts the ids from the generated sql of one table and writes them
  * into `<table>_<type>_ids.sql` in the same directory:
  * 
@@ -37,17 +47,7 @@ export function BuildCLI(): $CancellablePromise<$models.AppInfo | null> {
  */
 export function ExtractIDs(outDir: string, table: string, dmlType: string): $CancellablePromise<$models.IDFile | null> {
     return $Call.ByID(1185997018, outDir, table, dmlType).then(($result: any) => {
-        return $$createType3($result);
-    });
-}
-
-/**
- * ExtractAllIDs extracts the ids of every table in the sql directory, the
- * generated `<table>_<type>_ids.sql` files are written next to the sql files.
- */
-export function ExtractAllIDs(outDir: string): $CancellablePromise<$models.IDSummary | null> {
-    return $Call.ByID(2191128199, outDir).then(($result: any) => {
-        return $$createType12($result);
+        return $$createType5($result);
     });
 }
 
@@ -72,7 +72,7 @@ export function IsRunning(): $CancellablePromise<boolean> {
  */
 export function LoadConfig(): $CancellablePromise<$models.DiffConfig | null> {
     return $Call.ByID(4103518225).then(($result: any) => {
-        return $$createType5($result);
+        return $$createType7($result);
     });
 }
 
@@ -81,7 +81,7 @@ export function LoadConfig(): $CancellablePromise<$models.DiffConfig | null> {
  */
 export function LoadSQL(outDir: string): $CancellablePromise<$models.SQLFiles> {
     return $Call.ByID(3615291261, outDir).then(($result: any) => {
-        return $$createType6($result);
+        return $$createType8($result);
     });
 }
 
@@ -109,7 +109,7 @@ export function RecompareTable(cfg: $models.DiffConfig, table: string): $Cancell
  */
 export function RunDiff(cfg: $models.DiffConfig): $CancellablePromise<$models.RunResult | null> {
     return $Call.ByID(2888245939, cfg).then(($result: any) => {
-        return $$createType8($result);
+        return $$createType12($result);
     });
 }
 
@@ -137,14 +137,14 @@ export function Stop(): $CancellablePromise<void> {
 // Private type creation functions
 const $$createType0 = $models.AppInfo.createFrom;
 const $$createType1 = $Create.Nullable($$createType0);
-const $$createType2 = $models.IDFile.createFrom;
+const $$createType2 = $models.IDSummary.createFrom;
 const $$createType3 = $Create.Nullable($$createType2);
-const $$createType4 = $models.DiffConfig.createFrom;
+const $$createType4 = $models.IDFile.createFrom;
 const $$createType5 = $Create.Nullable($$createType4);
-const $$createType6 = $models.SQLFiles.createFrom;
-const $$createType7 = $models.RunResult.createFrom;
-const $$createType8 = $Create.Nullable($$createType7);
+const $$createType6 = $models.DiffConfig.createFrom;
+const $$createType7 = $Create.Nullable($$createType6);
+const $$createType8 = $models.SQLFiles.createFrom;
 const $$createType9 = $models.TableStat.createFrom;
 const $$createType10 = $Create.Nullable($$createType9);
-const $$createType11 = $models.IDSummary.createFrom;
+const $$createType11 = $models.RunResult.createFrom;
 const $$createType12 = $Create.Nullable($$createType11);

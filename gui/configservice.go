@@ -77,6 +77,8 @@ type DiffConfig struct {
 
 // AppInfo describes the paths which are used by the application.
 type AppInfo struct {
+	// ProjectRoot is the directory of the executable, diff.json, the sql files and
+	// the log file live next to it.
 	ProjectRoot string `json:"projectRoot"`
 	ConfigPath  string `json:"configPath"`
 	CLIPath     string `json:"cliPath"`
@@ -132,23 +134,81 @@ type RunResult struct {
 type ConfigService struct {
 	app *application.App
 
-	mu       sync.Mutex
-	cancel   context.CancelFunc
-	root     string
-	binPath  string
-	cfgPath  string
-	lastLogs []string
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	// root is the directory of the executable, the config file, the sql files and
+	// the log file are resolved based on it.
+	root string
+	// sourceRoot is the directory which contains the diff inspector source code,
+	// it is only used to compile the cli when the binary is absent.
+	sourceRoot string
+	binPath    string
+	cfgPath    string
+	lastLogs   []string
+	// hub forwards the events to the browsers which are connected to the web server.
+	hub *eventHub
 }
 
-// NewConfigService creates the service and resolves the project paths.
+// NewConfigService creates the service and resolves the program paths.
 func NewConfigService() *ConfigService {
-	root := findProjectRoot()
+	sourceRoot := findProjectRoot()
+	root := resolveConfigDir(sourceRoot)
+	binPath := resolveCLIPath()
 
 	return &ConfigService{
-		root:    root,
-		binPath: filepath.Join(root, "gui", "bin", cliBinaryName),
-		cfgPath: filepath.Join(root, configFileName),
+		root:       root,
+		sourceRoot: sourceRoot,
+		binPath:    binPath,
+		cfgPath:    filepath.Join(root, configFileName),
+		hub:        newEventHub(),
 	}
+}
+
+// emitLog sends one log line to the desktop window and to the browsers.
+func (s *ConfigService) emitLog(source, line string) {
+	payload := LogLine{Source: source, Line: line}
+	if s.app != nil {
+		s.app.Event.Emit(eventLog, payload)
+	}
+	s.hub.publish(eventLog, payload)
+}
+
+// resolveConfigDir returns the directory which owns diff.json, the sql files and
+// the log file.
+func resolveConfigDir(sourceRoot string) string {
+	return pickConfigDir(findExecDir(), sourceRoot)
+}
+
+// pickConfigDir returns the directory of the executable, unless it has no config
+// file yet and the source tree does (the executable of `wails3 dev` lives in a
+// temporary directory, its config file is in the source tree).
+func pickConfigDir(exeDir, sourceRoot string) string {
+	if _, err := os.Stat(filepath.Join(exeDir, configFileName)); err == nil {
+		return exeDir
+	}
+	if sourceRoot == "" {
+		return exeDir
+	}
+	if _, err := os.Stat(filepath.Join(sourceRoot, configFileName)); err != nil {
+		return exeDir
+	}
+
+	return sourceRoot
+}
+
+// resolveCLIPath returns the path of the diff inspector.
+func resolveCLIPath() string {
+	return pickCLIPath(findWorkDir())
+}
+
+// pickCLIPath returns the binary of the current working directory, the cli is
+// never searched next to the executable or in the source tree.
+func pickCLIPath(workDir string) string {
+	if workDir == "" {
+		return cliBinaryName
+	}
+
+	return filepath.Join(workDir, cliBinaryName)
 }
 
 // SetApp saves the application, it is used to emit events.
@@ -224,9 +284,7 @@ func (s *ConfigService) RunDiff(cfg DiffConfig) (*RunResult, error) {
 		lines = append(lines, line)
 		linesMu.Unlock()
 
-		if s.app != nil {
-			s.app.Event.Emit(eventLog, LogLine{Source: source, Line: line})
-		}
+		s.emitLog(source, line)
 	}
 
 	pr, pw := io.Pipe()
@@ -333,9 +391,7 @@ func (s *ConfigService) RecompareTable(cfg DiffConfig, table string) (*TableStat
 		lines = append(lines, line)
 		linesMu.Unlock()
 
-		if s.app != nil {
-			s.app.Event.Emit(eventLog, LogLine{Source: source, Line: line})
-		}
+		s.emitLog(source, line)
 	}
 
 	pr, pw := io.Pipe()
@@ -541,13 +597,16 @@ func writeConfigFile(path string, cfg DiffConfig) error {
 
 // buildCLI compiles the diff inspector with the linker flag which the old tidb dependency needs.
 func (s *ConfigService) buildCLI() (string, error) {
+	if s.sourceRoot == "" {
+		return "", fmt.Errorf("找不到对比程序源码目录（sync_diff_inspector/），请把 %s 放到 %s", cliBinaryName, filepath.Dir(s.binPath))
+	}
 	if err := os.MkdirAll(filepath.Dir(s.binPath), 0755); err != nil {
 		return "", fmt.Errorf("创建输出目录失败: %v", err)
 	}
 
 	pr, pw := io.Pipe()
 	cmd := exec.Command("go", "build", "-ldflags=-checklinkname=0", "-o", s.binPath, "./sync_diff_inspector/")
-	cmd.Dir = s.root
+	cmd.Dir = s.sourceRoot
 	cmd.Stdout = pw
 	cmd.Stderr = pw
 
@@ -556,11 +615,7 @@ func (s *ConfigService) buildCLI() (string, error) {
 		return "", fmt.Errorf("启动编译失败: %v", err)
 	}
 
-	go s.scanLines(pr, "build", func(source, line string) {
-		if s.app != nil {
-			s.app.Event.Emit(eventLog, LogLine{Source: source, Line: line})
-		}
-	})
+	go s.scanLines(pr, "build", s.emitLog)
 
 	if err := cmd.Wait(); err != nil {
 		_ = pw.Close()
@@ -867,7 +922,35 @@ func readFile(path string) string {
 	return string(content)
 }
 
-// findProjectRoot finds the directory which contains the diff inspector source code.
+// findWorkDir returns the directory where the application was started, an empty
+// string is returned when it can not be resolved.
+func findWorkDir() string {
+	if wd, err := os.Getwd(); err == nil {
+		return wd
+	}
+
+	return ""
+}
+
+// findExecDir returns the directory which contains the executable, diff.json and
+// the generated sql and log files live next to it.
+func findExecDir() string {
+	if exe, err := os.Executable(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+
+		return filepath.Dir(exe)
+	}
+	if wd, err := os.Getwd(); err == nil {
+		return wd
+	}
+
+	return "."
+}
+
+// findProjectRoot finds the directory which contains the diff inspector source code,
+// an empty string is returned when it is not found.
 func findProjectRoot() string {
 	candidates := make([]string, 0, 2)
 	if exe, err := os.Executable(); err == nil {
@@ -891,11 +974,7 @@ func findProjectRoot() string {
 		}
 	}
 
-	if wd, err := os.Getwd(); err == nil {
-		return filepath.Dir(wd)
-	}
-
-	return "."
+	return ""
 }
 
 // isProjectRoot returns true if the directory is the root of the diff inspector project.

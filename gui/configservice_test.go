@@ -16,6 +16,54 @@ func TestFindProjectRoot(t *testing.T) {
 	}
 }
 
+func TestPickConfigDir(t *testing.T) {
+	exeDir := t.TempDir()
+	sourceDir := t.TempDir()
+
+	// 程序目录没有配置文件时，使用源码目录的配置
+	if err := os.WriteFile(filepath.Join(sourceDir, configFileName), []byte("{}"), 0644); err != nil {
+		t.Fatalf("write the config of the source dir failed: %v", err)
+	}
+	if got := pickConfigDir(exeDir, sourceDir); got != sourceDir {
+		t.Fatalf("expect the config dir of the source tree, got %q", got)
+	}
+
+	// 程序目录有配置文件时，优先使用程序目录
+	if err := os.WriteFile(filepath.Join(exeDir, configFileName), []byte("{}"), 0644); err != nil {
+		t.Fatalf("write the config of the exec dir failed: %v", err)
+	}
+	if got := pickConfigDir(exeDir, sourceDir); got != exeDir {
+		t.Fatalf("expect the config dir of the executable, got %q", got)
+	}
+
+	// 两边都没有配置文件时，使用程序目录，配置文件会在那里创建
+	emptyDir := t.TempDir()
+	if got := pickConfigDir(emptyDir, ""); got != emptyDir {
+		t.Fatalf("expect the config dir of the executable, got %q", got)
+	}
+}
+
+func TestPickCLIPath(t *testing.T) {
+	workDir := t.TempDir()
+
+	// 只用当前目录的 sdi，文件存不存在都返回这个路径
+	workPath := filepath.Join(workDir, cliBinaryName)
+	if got := pickCLIPath(workDir); got != workPath {
+		t.Fatalf("expect the cli of the working directory, got %q", got)
+	}
+	if err := os.WriteFile(workPath, nil, 0755); err != nil {
+		t.Fatalf("write the cli of the work dir failed: %v", err)
+	}
+	if got := pickCLIPath(workDir); got != workPath {
+		t.Fatalf("expect the cli of the working directory, got %q", got)
+	}
+
+	// 取不到工作目录时退回裸文件名
+	if got := pickCLIPath(""); got != cliBinaryName {
+		t.Fatalf("expect the bare cli name, got %q", got)
+	}
+}
+
 func TestParseTableStats(t *testing.T) {
 	lines := []string{
 		`[2026/12/11 10:45:36.441 +08:00] [INFO] [diff.go:544] ["表：` + "`ztlj_hub`.`test`" + ` 新增 1 行 修改 2 行 删除 3 行 耗时 0h0m2s"]`,
