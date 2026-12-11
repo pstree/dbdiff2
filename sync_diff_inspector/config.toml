@@ -32,8 +32,9 @@ ignore-data-check = false
 # ignore check table's struct
 ignore-struct-check = false
 
-# the name of the file which saves sqls used to fix different data.
-fix-sql-file = "fix.sql"
+# the directory which saves the sqls used to fix different data.
+# every kind of sql is saved in a single file: insert.sql, update.sql, delete.sql
+out-dir = "sql"
 
 
 ######################### Tables config #########################

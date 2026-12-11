@@ -391,7 +391,7 @@ func getChunksForTable(table *TableInstance, columns []*model.ColumnInfo, chunkS
 			return chunks, nil
 		}
 
-		log.Warn("use tidb bucket information to get chunks failed, will split chunk by random again", zap.Int("get chunk", len(chunks)), zap.Error(err))
+		log.Debug("use tidb bucket information to get chunks failed, will split chunk by random again", zap.Int("get chunk", len(chunks)), zap.Error(err))
 	}
 
 	// get chunks from tidb bucket information failed, use random.

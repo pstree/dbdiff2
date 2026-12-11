@@ -1,0 +1,49 @@
+package main
+
+import (
+	"embed"
+	"log"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
+)
+
+//go:embed all:frontend/dist
+var assets embed.FS
+
+func init() {
+	// the event which streams the output of the diff inspector to the frontend.
+	application.RegisterEvent[LogLine](eventLog)
+}
+
+func main() {
+	service := NewConfigService()
+
+	app := application.New(application.Options{
+		Name:        "DB Diff",
+		Description: "MySQL 数据对比工具",
+		Services: []application.Service{
+			application.NewService(service),
+		},
+		Assets: application.AssetOptions{
+			Handler: application.AssetFileServerFS(assets),
+		},
+		Mac: application.MacOptions{
+			ApplicationShouldTerminateAfterLastWindowClosed: true,
+		},
+	})
+	service.SetApp(app)
+
+	app.Window.NewWithOptions(application.WebviewWindowOptions{
+		Title:            "DB Diff - MySQL 数据对比",
+		Width:            1280,
+		Height:           860,
+		MinWidth:         1000,
+		MinHeight:        660,
+		BackgroundColour: application.NewRGB(16, 19, 26),
+		URL:              "/",
+	})
+
+	if err := app.Run(); err != nil {
+		log.Fatal(err)
+	}
+}

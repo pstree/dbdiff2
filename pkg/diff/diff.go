@@ -45,6 +45,24 @@ type TableInstance struct {
 	SQLMode    string `json:"sql-mode"`
 }
 
+// DMLType is the type of the sql which is used to fix the different data.
+type DMLType string
+
+const (
+	// InsertSQL means the target database lacks some rows, the sql should insert them.
+	InsertSQL DMLType = "insert"
+	// UpdateSQL means the row exists in both databases but the data is different.
+	UpdateSQL DMLType = "update"
+	// DeleteSQL means the target database has some extra rows, the sql should delete them.
+	DeleteSQL DMLType = "delete"
+)
+
+// fixSQL saves one sql and it's type.
+type fixSQL struct {
+	Type DMLType
+	SQL  string
+}
+
 // TableDiff saves config for diff table
 type TableDiff struct {
 	// source tables
@@ -94,7 +112,7 @@ type TableDiff struct {
 	// get tidb statistics information from which table instance. if is nil, will split chunk by random.
 	TiDBStatsSource *TableInstance `json:"tidb-stats-source"`
 
-	sqlCh chan string
+	sqlCh chan fixSQL
 
 	wg sync.WaitGroup
 
@@ -122,9 +140,9 @@ func (t *TableDiff) setConfigHash() error {
 }
 
 // Equal tests whether two database have same data and schema.
-func (t *TableDiff) Equal(ctx context.Context, writeFixSQL func(string) error) (bool, bool, error) {
+func (t *TableDiff) Equal(ctx context.Context, writeFixSQL func(dmlType DMLType, sql string) error) (bool, bool, error) {
 	t.adjustConfig()
-	t.sqlCh = make(chan string)
+	t.sqlCh = make(chan fixSQL)
 
 	err := t.getTableInfo(ctx)
 	if err != nil {
@@ -181,15 +199,16 @@ func (t *TableDiff) CheckTableStruct(ctx context.Context) (bool, error) {
 
 	return true, nil
 }
-//检查校验数据相同配置
+
+// 检查校验数据相同配置
 func (t *TableDiff) adjustConfig() {
 	if t.ChunkSize <= 0 {
-		log.Warn("chunk size is less than 0, will use default value 1000", zap.Int("chunk size", t.ChunkSize))
+		log.Debug("chunk size is less than 0, will use default value 1000", zap.Int("chunk size", t.ChunkSize))
 		t.ChunkSize = 1000
 	}
 
 	if t.ChunkSize < 1000 || t.ChunkSize > 10000 {
-		log.Warn("chunk size is recommend in range [1000, 10000]", zap.Int("chunk size", t.ChunkSize))
+		log.Debug("chunk size is recommend in range [1000, 10000]", zap.Int("chunk size", t.ChunkSize))
 	}
 
 	if len(t.Range) == 0 {
@@ -239,7 +258,7 @@ func (t *TableDiff) CheckTableData(ctx context.Context) (equal bool, err error) 
 	}
 
 	if len(chunks) == 0 {
-		log.Info("don't have checkpoint info, or the last check success, or config changed, will split chunks")
+		log.Debug("don't have checkpoint info, or the last check success, or config changed, will split chunks")
 
 		fromCheckpoint = false
 		chunks, err = SplitChunks(ctx, table, t.Fields, t.Range, t.ChunkSize, t.Collation, useTiDB, t.CpDB)
@@ -249,7 +268,7 @@ func (t *TableDiff) CheckTableData(ctx context.Context) (equal bool, err error) 
 	}
 
 	if len(chunks) == 0 {
-		log.Warn("get 0 chunks, table is not checked", zap.String("table", dbutil.TableName(t.TargetTable.Schema, t.TargetTable.Table)))
+		log.Debug("get 0 chunks, table is not checked", zap.String("table", dbutil.TableName(t.TargetTable.Schema, t.TargetTable.Table)))
 		return true, nil
 	}
 
@@ -323,7 +342,7 @@ func (t *TableDiff) LoadCheckpoint(ctx context.Context) ([]*ChunkRange, error) {
 		}
 
 		if useCheckpoint {
-			log.Info("use checkpoint to load chunks")
+			log.Debug("use checkpoint to load chunks")
 			chunks, err := loadChunks(ctx1, t.CpDB, t.TargetTable.InstanceID, t.TargetTable.Schema, t.TargetTable.Table)
 			if err != nil {
 				log.Error("load chunks info", zap.Error(err))
@@ -381,7 +400,7 @@ func (t *TableDiff) checkChunksDataEqual(ctx context.Context, filterByRand bool,
 				resultCh <- false
 			} else {
 				if !eq {
-					log.Warn("check chunk data not equal", zap.String("chunk", chunk.String()))
+					log.Debug("check chunk data not equal", zap.String("chunk", chunk.String()))
 				}
 				resultCh <- eq
 			}
@@ -450,7 +469,7 @@ func (t *TableDiff) checkChunkDataEqual(ctx context.Context, filterByRand bool, 
 	}
 
 	// if checksum is not equal or don't need compare checksum, compare the data
-	log.Info("select data and then check data", zap.String("table", dbutil.TableName(t.TargetTable.Schema, t.TargetTable.Table)), zap.String("where", chunk.Where), zap.Reflect("args", chunk.Args))
+	log.Debug("select data and then check data", zap.String("table", dbutil.TableName(t.TargetTable.Schema, t.TargetTable.Table)), zap.String("where", chunk.Where), zap.Reflect("args", chunk.Args))
 
 	equal, err = t.compareRows(ctx, chunk)
 	if err != nil {
@@ -477,11 +496,11 @@ func (t *TableDiff) compareChecksum(ctx context.Context, chunk *ChunkRange) (boo
 	getTargetChecksumDuration := time.Since(getTargetChecksumTime)
 
 	if sourceChecksum == targetChecksum {
-		log.Info("checksum is equal", zap.String("table", dbutil.TableName(t.TargetTable.Schema, t.TargetTable.Table)), zap.String("where", dbutil.ReplacePlaceholder(chunk.Where, chunk.Args)), zap.Int64("checksum", sourceChecksum), zap.Duration("get source checksum cost", getSourceChecksumDuration), zap.Duration("get target checksum cost", getTargetChecksumDuration))
+		log.Debug("checksum is equal", zap.String("table", dbutil.TableName(t.TargetTable.Schema, t.TargetTable.Table)), zap.String("where", dbutil.ReplacePlaceholder(chunk.Where, chunk.Args)), zap.Int64("checksum", sourceChecksum), zap.Duration("get source checksum cost", getSourceChecksumDuration), zap.Duration("get target checksum cost", getTargetChecksumDuration))
 		return true, nil
 	}
 
-	log.Warn("checksum is not equal", zap.String("table", dbutil.TableName(t.TargetTable.Schema, t.TargetTable.Table)), zap.String("where", dbutil.ReplacePlaceholder(chunk.Where, chunk.Args)), zap.Int64("source checksum", sourceChecksum), zap.Int64("target checksum", targetChecksum), zap.Duration("get source checksum cost", getSourceChecksumDuration), zap.Duration("get target checksum cost", getTargetChecksumDuration))
+	log.Debug("checksum is not equal", zap.String("table", dbutil.TableName(t.TargetTable.Schema, t.TargetTable.Table)), zap.String("where", dbutil.ReplacePlaceholder(chunk.Where, chunk.Args)), zap.Int64("source checksum", sourceChecksum), zap.Int64("target checksum", targetChecksum), zap.Duration("get source checksum cost", getSourceChecksumDuration), zap.Duration("get target checksum cost", getTargetChecksumDuration))
 
 	return false, nil
 }
@@ -566,10 +585,7 @@ func (t *TableDiff) compareRows(ctx context.Context, chunk *ChunkRange) (bool, e
 		if index1 == len(rowsData1) {
 			// all the rowsData2's data should be deleted
 			for ; index2 < len(rowsData2); index2++ {
-				sql := generateDML("delete", rowsData2[index2], t.TargetTable.info, t.TargetTable.Schema)
-				log.Info("[delete]", zap.String("sql", sql))
-				t.wg.Add(1)
-				t.sqlCh <- sql
+				t.sendFixSQL(DeleteSQL, generateDML("delete", rowsData2[index2], t.TargetTable.info))
 				equal = false
 			}
 			break
@@ -577,10 +593,7 @@ func (t *TableDiff) compareRows(ctx context.Context, chunk *ChunkRange) (bool, e
 		if index2 == len(rowsData2) {
 			// rowsData2 lack some data, should insert them
 			for ; index1 < len(rowsData1); index1++ {
-				sql := generateDML("replace", rowsData1[index1], t.TargetTable.info, t.TargetTable.Schema)
-				log.Info("[insert]", zap.String("sql", sql))
-				t.wg.Add(1)
-				t.sqlCh <- sql
+				t.sendFixSQL(InsertSQL, generateDML("insert", rowsData1[index1], t.TargetTable.info))
 				equal = false
 			}
 			break
@@ -598,24 +611,15 @@ func (t *TableDiff) compareRows(ctx context.Context, chunk *ChunkRange) (bool, e
 		switch cmp {
 		case 1:
 			// delete
-			sql := generateDML("delete", rowsData2[index2], t.TargetTable.info, t.TargetTable.Schema)
-			log.Info("[delete]", zap.String("sql", sql))
-			t.wg.Add(1)
-			t.sqlCh <- sql
+			t.sendFixSQL(DeleteSQL, generateDML("delete", rowsData2[index2], t.TargetTable.info))
 			index2++
 		case -1:
 			// insert
-			sql := generateDML("replace", rowsData1[index1], t.TargetTable.info, t.TargetTable.Schema)
-			log.Info("[insert]", zap.String("sql", sql))
-			t.wg.Add(1)
-			t.sqlCh <- sql
+			t.sendFixSQL(InsertSQL, generateDML("insert", rowsData1[index1], t.TargetTable.info))
 			index1++
 		case 0:
 			// update
-			sql := generateDML("replace", rowsData1[index1], t.TargetTable.info, t.TargetTable.Schema)
-			log.Info("[update]", zap.String("sql", sql))
-			t.wg.Add(1)
-			t.sqlCh <- sql
+			t.sendFixSQL(UpdateSQL, generateUpdateDML(rowsData1[index1], t.TargetTable.info, orderKeyCols))
 			index1++
 			index2++
 		}
@@ -624,8 +628,19 @@ func (t *TableDiff) compareRows(ctx context.Context, chunk *ChunkRange) (bool, e
 	return equal, nil
 }
 
+// sendFixSQL sends the sql to the writer if it is valid.
+func (t *TableDiff) sendFixSQL(dmlType DMLType, sql string) {
+	if sql == "" {
+		return
+	}
+
+	log.Debug("["+string(dmlType)+"]", zap.String("sql", sql))
+	t.wg.Add(1)
+	t.sqlCh <- fixSQL{Type: dmlType, SQL: sql}
+}
+
 // WriteSqls write sqls to file
-func (t *TableDiff) WriteSqls(ctx context.Context, writeFixSQL func(string) error) chan bool {
+func (t *TableDiff) WriteSqls(ctx context.Context, writeFixSQL func(dmlType DMLType, sql string) error) chan bool {
 	t.wg.Add(1)
 	stopWriteCh := make(chan bool)
 
@@ -640,9 +655,9 @@ func (t *TableDiff) WriteSqls(ctx context.Context, writeFixSQL func(string) erro
 					return
 				}
 
-				err := writeFixSQL(fmt.Sprintf("%s\n", dml))
+				err := writeFixSQL(dml.Type, dml.SQL)
 				if err != nil {
-					log.Error("write sql failed", zap.String("sql", dml), zap.Error(err))
+					log.Error("write sql failed", zap.String("type", string(dml.Type)), zap.String("sql", dml.SQL), zap.Error(err))
 				}
 				t.wg.Done()
 			case <-stopWriteCh:
@@ -702,9 +717,9 @@ func (t *TableDiff) UpdateSummaryInfo(ctx context.Context) chan bool {
 	return stopUpdateCh
 }
 
-func generateDML(tp string, data map[string]*dbutil.ColumnData, table *model.TableInfo, schema string) (sql string) {
+func generateDML(tp string, data map[string]*dbutil.ColumnData, table *model.TableInfo) (sql string) {
 	switch tp {
-	case "replace":
+	case "insert":
 		colNames := make([]string, 0, len(table.Columns))
 		values := make([]string, 0, len(table.Columns))
 		for _, col := range table.Columns {
@@ -713,19 +728,10 @@ func generateDML(tp string, data map[string]*dbutil.ColumnData, table *model.Tab
 			}
 
 			colNames = append(colNames, dbutil.ColumnName(col.Name.O))
-			if data[col.Name.O].IsNull {
-				values = append(values, "NULL")
-				continue
-			}
-
-			if needQuotes(col.FieldType) {
-				values = append(values, fmt.Sprintf("'%s'", strings.Replace(string(data[col.Name.O].Data), "'", "\\'", -1)))
-			} else {
-				values = append(values, string(data[col.Name.O].Data))
-			}
+			values = append(values, columnValue(col, data[col.Name.O]))
 		}
 
-		sql = fmt.Sprintf("REPLACE INTO %s(%s) VALUES (%s);", dbutil.TableName(schema, table.Name.O), strings.Join(colNames, ","), strings.Join(values, ","))
+		sql = fmt.Sprintf("INSERT INTO %s(%s) VALUES (%s);", dbutil.ColumnName(table.Name.O), strings.Join(colNames, ","), strings.Join(values, ","))
 	case "delete":
 		kvs := make([]string, 0, len(table.Columns))
 		for _, col := range table.Columns {
@@ -733,23 +739,77 @@ func generateDML(tp string, data map[string]*dbutil.ColumnData, table *model.Tab
 				continue
 			}
 
-			if data[col.Name.O].IsNull {
-				kvs = append(kvs, fmt.Sprintf("%s is NULL", dbutil.ColumnName(col.Name.O)))
-				continue
-			}
-
-			if needQuotes(col.FieldType) {
-				kvs = append(kvs, fmt.Sprintf("%s = '%s'", dbutil.ColumnName(col.Name.O), strings.Replace(string(data[col.Name.O].Data), "'", "\\'", -1)))
-			} else {
-				kvs = append(kvs, fmt.Sprintf("%s = %s", dbutil.ColumnName(col.Name.O), string(data[col.Name.O].Data)))
-			}
+			kvs = append(kvs, columnCondition(col, data[col.Name.O]))
 		}
-		sql = fmt.Sprintf("DELETE FROM %s WHERE %s;", dbutil.TableName(schema, table.Name.O), strings.Join(kvs, " AND "))
+		sql = fmt.Sprintf("DELETE FROM %s WHERE %s;", dbutil.ColumnName(table.Name.O), strings.Join(kvs, " AND "))
 	default:
 		log.Error("unknown sql type", zap.String("type", tp))
 	}
 
 	return
+}
+
+// generateUpdateDML generates the sql which updates the target row by the source row,
+// the where clause only uses the index fields because the other columns are different.
+func generateUpdateDML(data map[string]*dbutil.ColumnData, table *model.TableInfo, orderKeyCols []*model.ColumnInfo) (sql string) {
+	keyColumns := make(map[string]struct{}, len(orderKeyCols))
+	for _, col := range orderKeyCols {
+		keyColumns[col.Name.O] = struct{}{}
+	}
+
+	setClauses := make([]string, 0, len(table.Columns))
+	whereClauses := make([]string, 0, len(orderKeyCols))
+	for _, col := range table.Columns {
+		if col.IsGenerated() {
+			continue
+		}
+
+		columnData, ok := data[col.Name.O]
+		if !ok {
+			continue
+		}
+
+		if _, ok := keyColumns[col.Name.O]; ok {
+			whereClauses = append(whereClauses, columnCondition(col, columnData))
+			continue
+		}
+
+		setClauses = append(setClauses, fmt.Sprintf("%s = %s", dbutil.ColumnName(col.Name.O), columnValue(col, columnData)))
+	}
+
+	if len(setClauses) == 0 || len(whereClauses) == 0 {
+		// can't generate a valid update sql, use insert instead to make sure the data can be fixed.
+		log.Warn("can't generate update sql, use insert sql instead", zap.String("table", dbutil.ColumnName(table.Name.O)))
+		return generateDML("insert", data, table)
+	}
+
+	return fmt.Sprintf("UPDATE %s SET %s WHERE %s;", dbutil.ColumnName(table.Name.O), strings.Join(setClauses, ", "), strings.Join(whereClauses, " AND "))
+}
+
+// columnValue returns the value of the column which is used in insert/update sql.
+func columnValue(col *model.ColumnInfo, data *dbutil.ColumnData) string {
+	if data == nil || data.IsNull {
+		return "NULL"
+	}
+
+	if needQuotes(col.FieldType) {
+		return fmt.Sprintf("'%s'", strings.Replace(string(data.Data), "'", "\\'", -1))
+	}
+
+	return string(data.Data)
+}
+
+// columnCondition returns the condition of the column which is used in where clause.
+func columnCondition(col *model.ColumnInfo, data *dbutil.ColumnData) string {
+	if data == nil || data.IsNull {
+		return fmt.Sprintf("%s is NULL", dbutil.ColumnName(col.Name.O))
+	}
+
+	if needQuotes(col.FieldType) {
+		return fmt.Sprintf("%s = '%s'", dbutil.ColumnName(col.Name.O), strings.Replace(string(data.Data), "'", "\\'", -1))
+	}
+
+	return fmt.Sprintf("%s = %s", dbutil.ColumnName(col.Name.O), string(data.Data))
 }
 
 func compareData(map1, map2 map[string]*dbutil.ColumnData, orderKeyCols []*model.ColumnInfo) (equal bool, cmp int32, err error) {
@@ -767,11 +827,11 @@ func compareData(map1, map2 map[string]*dbutil.ColumnData, orderKeyCols []*model
 		}
 
 		if cmp == 0 {
-			log.Warn("find different row", zap.String("column", key), zap.String("row1", rowToString(map1)), zap.String("row2", rowToString(map2)))
+			log.Debug("find different row", zap.String("column", key), zap.String("row1", rowToString(map1)), zap.String("row2", rowToString(map2)))
 		} else if cmp > 0 {
-			log.Warn("target had superfluous data", zap.String("row", rowToString(map2)))
+			log.Debug("target had superfluous data", zap.String("row", rowToString(map2)))
 		} else {
-			log.Warn("target lack data", zap.String("row", rowToString(map1)))
+			log.Debug("target lack data", zap.String("row", rowToString(map1)))
 		}
 	}()
 

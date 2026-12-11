@@ -1,0 +1,745 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
+)
+
+const (
+	// configFileName is the config file which is used by the diff inspector.
+	configFileName = "diff.json"
+	// cliBinaryName is the name of the compiled diff inspector.
+	cliBinaryName = "sdi"
+	// eventLog is the event which is used to stream the output to the frontend.
+	eventLog = "diff:log"
+
+	// defaultChunkSize is the chunk size used by the gui, the cli default 1000 creates
+	// too many chunks when a table has tens of millions of rows.
+	defaultChunkSize = 5000
+	// defaultCheckThreadCount is the goroutines used to check the data.
+	defaultCheckThreadCount = 8
+	// sqlPreviewLines is the max sql lines of a table which are sent to the frontend,
+	// the sql files may be very large so they are previewed instead of being loaded.
+	sqlPreviewLines = 200
+)
+
+var tableStatRegexp = regexp.MustCompile(`表：(.+?) 新增 (\d+) 行 修改 (\d+) 行 删除 (\d+) 行 耗时 (\d+h\d+m\d+s)`)
+
+// DBConfig is the config of one database.
+type DBConfig struct {
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	User     string `json:"user"`
+	Password string `json:"password"`
+	Database string `json:"database"`
+}
+
+// Scripts defines which kinds of sql should be generated.
+type Scripts struct {
+	Insert bool `json:"insert"`
+	Update bool `json:"update"`
+	Delete bool `json:"delete"`
+}
+
+// DiffConfig is the content of diff.json.
+type DiffConfig struct {
+	OutDir        string   `json:"outDir"`
+	LogFile       string   `json:"logFile"`
+	Source        DBConfig `json:"source"`
+	Target        DBConfig `json:"target"`
+	IncludeTable  []string `json:"includeTable"`
+	IgnoreColumns []string `json:"ignoreColumns"`
+	Scripts       Scripts  `json:"scripts"`
+
+	// ChunkSize is the rows checked in one chunk.
+	ChunkSize int `json:"chunk-size"`
+	// CheckThreadCount is the goroutines created to check the data.
+	CheckThreadCount int `json:"check-thread-count"`
+	// UseChecksum compares the data by checksum before checking the rows.
+	UseChecksum bool `json:"use-checksum"`
+	// UseCheckpoint continues the check from the latest checkpoint.
+	UseCheckpoint bool `json:"use-checkpoint"`
+}
+
+// AppInfo describes the paths which are used by the application.
+type AppInfo struct {
+	ProjectRoot string `json:"projectRoot"`
+	ConfigPath  string `json:"configPath"`
+	CLIPath     string `json:"cliPath"`
+	CLIExists   bool   `json:"cliExists"`
+}
+
+// LogLine is one line of the output.
+type LogLine struct {
+	Source string `json:"source"`
+	Line   string `json:"line"`
+}
+
+// TableStat is the compare result of one table.
+type TableStat struct {
+	Table  string `json:"table"`
+	Insert int    `json:"insert"`
+	Update int    `json:"update"`
+	Delete int    `json:"delete"`
+	Cost   string `json:"cost"`
+}
+
+// SQLPreview is a part of the generated sql of one dml type.
+type SQLPreview struct {
+	Content   string `json:"content"`
+	Lines     int    `json:"lines"`
+	Truncated bool   `json:"truncated"`
+}
+
+// TableSQL is the generated sql of one table.
+type TableSQL struct {
+	Table  string     `json:"table"`
+	Insert SQLPreview `json:"insert"`
+	Update SQLPreview `json:"update"`
+	Delete SQLPreview `json:"delete"`
+}
+
+// SQLFiles is the content of the generated sql files, the sql is grouped by table.
+type SQLFiles struct {
+	OutDir string     `json:"outDir"`
+	Tables []TableSQL `json:"tables"`
+}
+
+// RunResult is the result of one compare task.
+type RunResult struct {
+	ExitCode int         `json:"exitCode"`
+	Cost     string      `json:"cost"`
+	Tables   []TableStat `json:"tables"`
+	SQL      SQLFiles    `json:"sql"`
+	LogFile  string      `json:"logFile"`
+}
+
+// ConfigService provides the config edit and the compare task for the frontend.
+type ConfigService struct {
+	app *application.App
+
+	mu       sync.Mutex
+	cancel   context.CancelFunc
+	root     string
+	binPath  string
+	cfgPath  string
+	lastLogs []string
+}
+
+// NewConfigService creates the service and resolves the project paths.
+func NewConfigService() *ConfigService {
+	root := findProjectRoot()
+
+	return &ConfigService{
+		root:    root,
+		binPath: filepath.Join(root, "gui", "bin", cliBinaryName),
+		cfgPath: filepath.Join(root, configFileName),
+	}
+}
+
+// SetApp saves the application, it is used to emit events.
+func (s *ConfigService) SetApp(app *application.App) {
+	s.app = app
+}
+
+// Info returns the paths which are used by the application.
+func (s *ConfigService) Info() AppInfo {
+	info := AppInfo{
+		ProjectRoot: s.root,
+		ConfigPath:  s.cfgPath,
+		CLIPath:     s.binPath,
+	}
+	if _, err := os.Stat(s.binPath); err == nil {
+		info.CLIExists = true
+	}
+
+	return info
+}
+
+// LoadConfig loads the config file, the default config is returned if it doesn't exist.
+func (s *ConfigService) LoadConfig() (*DiffConfig, error) {
+	return s.loadConfigFile()
+}
+
+// SaveConfig writes the config into the config file.
+func (s *ConfigService) SaveConfig(cfg DiffConfig) (string, error) {
+	if err := s.saveConfigFile(cfg); err != nil {
+		return "", err
+	}
+
+	return s.cfgPath, nil
+}
+
+// RunDiff saves the config and runs the diff inspector, the output is streamed by the `diff:log` event.
+func (s *ConfigService) RunDiff(cfg DiffConfig) (*RunResult, error) {
+	s.mu.Lock()
+	if s.cancel != nil {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("对比任务正在运行，请等待结束或先停止")
+	}
+	if err := s.saveConfigFile(cfg); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+
+	if _, err := os.Stat(s.binPath); err != nil {
+		if _, err = s.buildCLI(); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	s.mu.Unlock()
+
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		s.cancel = nil
+		s.mu.Unlock()
+	}()
+
+	startTime := time.Now()
+	logPath := s.absPath(cfg.LogFile)
+	lines := make([]string, 0, 64)
+	var linesMu sync.Mutex
+
+	appendLine := func(source, line string) {
+		linesMu.Lock()
+		lines = append(lines, line)
+		linesMu.Unlock()
+
+		if s.app != nil {
+			s.app.Event.Emit(eventLog, LogLine{Source: source, Line: line})
+		}
+	}
+
+	pr, pw := io.Pipe()
+	cmd := exec.CommandContext(ctx, s.binPath, "-config", s.cfgPath)
+	cmd.Dir = s.root
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+
+	if err := cmd.Start(); err != nil {
+		_ = pw.Close()
+		return nil, fmt.Errorf("启动对比程序失败: %v", err)
+	}
+
+	go s.scanLines(pr, "process", appendLine)
+	if logPath != "" {
+		go s.tailLogFile(ctx, logPath, appendLine)
+	}
+
+	waitErr := cmd.Wait()
+	_ = pw.Close()
+	// give the log tail a chance to flush the last lines.
+	time.Sleep(300 * time.Millisecond)
+
+	exitCode := 0
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if ok := asExitError(waitErr, &exitErr); ok {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = -1
+			appendLine("process", waitErr.Error())
+		}
+	}
+
+	linesMu.Lock()
+	s.lastLogs = lines
+	result := &RunResult{
+		ExitCode: exitCode,
+		Cost:     formatCost(time.Since(startTime)),
+		Tables:   parseTableStats(lines),
+		SQL:      s.readSQLFiles(cfg.OutDir),
+		LogFile:  logPath,
+	}
+	linesMu.Unlock()
+
+	return result, nil
+}
+
+// Stop stops the running compare task.
+func (s *ConfigService) Stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.cancel != nil {
+		s.cancel()
+	}
+}
+
+// IsRunning returns true if a compare task is running.
+func (s *ConfigService) IsRunning() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.cancel != nil
+}
+
+// BuildCLI compiles the diff inspector.
+func (s *ConfigService) BuildCLI() (*AppInfo, error) {
+	if _, err := s.buildCLI(); err != nil {
+		return nil, err
+	}
+
+	info := s.Info()
+
+	return &info, nil
+}
+
+// LoadSQL re-reads the generated sql files.
+func (s *ConfigService) LoadSQL(outDir string) SQLFiles {
+	if outDir == "" {
+		outDir = "sql"
+	}
+
+	return s.readSQLFiles(outDir)
+}
+
+// OpenOutDir opens the sql output directory in the file manager.
+func (s *ConfigService) OpenOutDir(outDir string) {
+	dir := s.absPath(outDir)
+	if dir == "" {
+		return
+	}
+
+	_ = exec.Command("xdg-open", dir).Start()
+}
+
+// loadConfigFile loads the config from the config file.
+func (s *ConfigService) loadConfigFile() (*DiffConfig, error) {
+	content, err := os.ReadFile(s.cfgPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return defaultConfig(), nil
+		}
+		return nil, fmt.Errorf("读取配置文件失败: %v", err)
+	}
+
+	cfg := &DiffConfig{}
+	if err := json.Unmarshal(content, cfg); err != nil {
+		return nil, fmt.Errorf("解析配置文件失败: %v", err)
+	}
+	if cfg.OutDir == "" {
+		cfg.OutDir = "sql"
+	}
+	if cfg.IncludeTable == nil {
+		cfg.IncludeTable = []string{}
+	}
+	if cfg.IgnoreColumns == nil {
+		cfg.IgnoreColumns = []string{}
+	}
+	applyConfigDefaults(cfg, content)
+
+	return cfg, nil
+}
+
+// applyConfigDefaults fills the advanced options which are absent in the config file,
+// a config file written by an older version doesn't contain them.
+func applyConfigDefaults(cfg *DiffConfig, content []byte) {
+	if cfg.ChunkSize <= 0 {
+		cfg.ChunkSize = defaultChunkSize
+	}
+	if cfg.CheckThreadCount <= 0 {
+		cfg.CheckThreadCount = defaultCheckThreadCount
+	}
+
+	keys := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(content, &keys); err != nil {
+		return
+	}
+	if _, ok := keys["use-checksum"]; !ok {
+		cfg.UseChecksum = true
+	}
+	if _, ok := keys["use-checkpoint"]; !ok {
+		cfg.UseCheckpoint = true
+	}
+}
+
+// saveConfigFile writes the config into the config file.
+func (s *ConfigService) saveConfigFile(cfg DiffConfig) error {
+	if err := validateConfig(cfg); err != nil {
+		return err
+	}
+
+	if cfg.IncludeTable == nil {
+		cfg.IncludeTable = []string{}
+	}
+	if cfg.IgnoreColumns == nil {
+		cfg.IgnoreColumns = []string{}
+	}
+	if cfg.ChunkSize <= 0 {
+		cfg.ChunkSize = defaultChunkSize
+	}
+	if cfg.CheckThreadCount <= 0 {
+		cfg.CheckThreadCount = defaultCheckThreadCount
+	}
+
+	content, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("序列化配置失败: %v", err)
+	}
+
+	if err := os.WriteFile(s.cfgPath, append(content, '\n'), 0644); err != nil {
+		return fmt.Errorf("写入配置文件失败: %v", err)
+	}
+
+	return nil
+}
+
+// buildCLI compiles the diff inspector with the linker flag which the old tidb dependency needs.
+func (s *ConfigService) buildCLI() (string, error) {
+	if err := os.MkdirAll(filepath.Dir(s.binPath), 0755); err != nil {
+		return "", fmt.Errorf("创建输出目录失败: %v", err)
+	}
+
+	pr, pw := io.Pipe()
+	cmd := exec.Command("go", "build", "-ldflags=-checklinkname=0", "-o", s.binPath, "./sync_diff_inspector/")
+	cmd.Dir = s.root
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+
+	if err := cmd.Start(); err != nil {
+		_ = pw.Close()
+		return "", fmt.Errorf("启动编译失败: %v", err)
+	}
+
+	go s.scanLines(pr, "build", func(source, line string) {
+		if s.app != nil {
+			s.app.Event.Emit(eventLog, LogLine{Source: source, Line: line})
+		}
+	})
+
+	if err := cmd.Wait(); err != nil {
+		_ = pw.Close()
+		return "", fmt.Errorf("编译对比程序失败: %v", err)
+	}
+	_ = pw.Close()
+
+	return s.binPath, nil
+}
+
+// scanLines reads the output line by line and sends it to the frontend.
+func (s *ConfigService) scanLines(r io.Reader, source string, appendLine func(source, line string)) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if line == "" {
+			continue
+		}
+		appendLine(source, line)
+	}
+}
+
+// tailLogFile follows the log file and sends the new lines to the frontend.
+func (s *ConfigService) tailLogFile(ctx context.Context, path string, appendLine func(source, line string)) {
+	var offset int64
+	if file, err := os.Open(path); err == nil {
+		if stat, err := file.Stat(); err == nil {
+			offset = stat.Size()
+		}
+		_ = file.Close()
+	}
+
+	pending := ""
+	ticker := time.NewTicker(120 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			s.readNewLines(path, &offset, &pending, appendLine)
+			return
+		case <-ticker.C:
+			s.readNewLines(path, &offset, &pending, appendLine)
+		}
+	}
+}
+
+// readNewLines reads the new content of the log file since the last offset.
+func (s *ConfigService) readNewLines(path string, offset *int64, pending *string, appendLine func(source, line string)) {
+	file, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+
+	stat, err := file.Stat()
+	if err != nil {
+		return
+	}
+
+	if stat.Size() < *offset {
+		// the log file is rotated
+		*offset = 0
+		*pending = ""
+	}
+	if stat.Size() == *offset {
+		return
+	}
+
+	chunk := make([]byte, stat.Size()-*offset)
+	n, err := file.ReadAt(chunk, *offset)
+	if n <= 0 || err != nil {
+		return
+	}
+	*offset += int64(n)
+
+	lines := strings.Split(*pending+string(chunk[:n]), "\n")
+	*pending = lines[len(lines)-1]
+	for _, line := range lines[:len(lines)-1] {
+		line = strings.TrimRight(line, "\r")
+		if line != "" {
+			appendLine("log", line)
+		}
+	}
+}
+
+// readSQLFiles reads the generated sql files.
+func (s *ConfigService) readSQLFiles(outDir string) SQLFiles {
+	if outDir == "" {
+		outDir = "sql"
+	}
+
+	dir := s.absPath(outDir)
+
+	return SQLFiles{OutDir: dir, Tables: readTableSQLFiles(dir)}
+}
+
+// readTableSQLFiles reads the sql files of every table, the files are named as
+// `<table>_<dmlType>.sql` and they are grouped by table.
+func readTableSQLFiles(dir string) []TableSQL {
+	tables := make(map[string]*TableSQL)
+	for _, dmlType := range []string{"insert", "update", "delete"} {
+		names, err := filepath.Glob(filepath.Join(dir, "*_"+dmlType+".sql"))
+		if err != nil {
+			continue
+		}
+		sort.Strings(names)
+
+		for _, name := range names {
+			table := strings.TrimSuffix(filepath.Base(name), "_"+dmlType+".sql")
+			entry, ok := tables[table]
+			if !ok {
+				entry = &TableSQL{Table: table}
+				tables[table] = entry
+			}
+
+			switch dmlType {
+			case "insert":
+				entry.Insert = readSQLPreview(name)
+			case "update":
+				entry.Update = readSQLPreview(name)
+			case "delete":
+				entry.Delete = readSQLPreview(name)
+			}
+		}
+	}
+
+	result := make([]TableSQL, 0, len(tables))
+	for _, entry := range tables {
+		if entry.Insert.Lines == 0 && entry.Update.Lines == 0 && entry.Delete.Lines == 0 {
+			continue
+		}
+		result = append(result, *entry)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Table < result[j].Table })
+
+	return result
+}
+
+// readSQLPreview reads the first sqlPreviewLines lines of the sql file and counts
+// all the lines, so a huge sql file won't be loaded into the memory at once.
+func readSQLPreview(path string) SQLPreview {
+	file, err := os.Open(path)
+	if err != nil {
+		return SQLPreview{}
+	}
+	defer file.Close()
+
+	preview := SQLPreview{}
+	var builder strings.Builder
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+
+		preview.Lines++
+		if preview.Lines <= sqlPreviewLines {
+			builder.WriteString(line)
+			builder.WriteString("\n")
+		}
+	}
+
+	preview.Content = builder.String()
+	preview.Truncated = preview.Lines > sqlPreviewLines
+
+	return preview
+}
+
+// absPath returns the absolute path based on the project root.
+func (s *ConfigService) absPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	if filepath.IsAbs(path) {
+		return path
+	}
+
+	return filepath.Join(s.root, path)
+}
+
+// parseTableStats parses the table statistics from the log lines.
+func parseTableStats(lines []string) []TableStat {
+	stats := make([]TableStat, 0, 4)
+	for _, line := range lines {
+		matches := tableStatRegexp.FindStringSubmatch(line)
+		if len(matches) != 6 {
+			continue
+		}
+
+		insert, _ := strconv.Atoi(matches[2])
+		update, _ := strconv.Atoi(matches[3])
+		deleteNum, _ := strconv.Atoi(matches[4])
+		stats = append(stats, TableStat{
+			Table:  matches[1],
+			Insert: insert,
+			Update: update,
+			Delete: deleteNum,
+			Cost:   matches[5],
+		})
+	}
+
+	return stats
+}
+
+// formatCost formats the duration as xxhxxmxxs.
+func formatCost(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+
+	return fmt.Sprintf("%dh%dm%ds", int64(d.Hours()), int64(d.Minutes())%60, int64(d.Seconds())%60)
+}
+
+// validateConfig checks the config before it is saved.
+func validateConfig(cfg DiffConfig) error {
+	for name, db := range map[string]DBConfig{"source": cfg.Source, "target": cfg.Target} {
+		if db.Host == "" || db.Port == 0 || db.Database == "" {
+			return fmt.Errorf("%s 数据库的 host、port、database 不能为空", name)
+		}
+	}
+	if len(cfg.IncludeTable) == 0 {
+		return fmt.Errorf("includeTable 不能为空")
+	}
+	for _, table := range cfg.IncludeTable {
+		if strings.TrimSpace(table) == "" {
+			return fmt.Errorf("includeTable 中存在空表名")
+		}
+	}
+
+	return nil
+}
+
+// defaultConfig returns the default config when the config file doesn't exist.
+func defaultConfig() *DiffConfig {
+	return &DiffConfig{
+		OutDir:           "sql",
+		LogFile:          "log/ndsdiff.log",
+		Source:           DBConfig{Host: "127.0.0.1", Port: 3306, User: "root"},
+		Target:           DBConfig{Host: "127.0.0.1", Port: 3306, User: "root"},
+		IncludeTable:     []string{},
+		Scripts:          Scripts{Insert: true, Update: true, Delete: true},
+		ChunkSize:        defaultChunkSize,
+		CheckThreadCount: defaultCheckThreadCount,
+		UseChecksum:      true,
+		UseCheckpoint:    true,
+	}
+}
+
+// readFile returns the content of the file, empty string is returned if read failed.
+func readFile(path string) string {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+
+	return string(content)
+}
+
+// findProjectRoot finds the directory which contains the diff inspector source code.
+func findProjectRoot() string {
+	candidates := make([]string, 0, 2)
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Dir(exe))
+	}
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, wd)
+	}
+
+	for _, candidate := range candidates {
+		dir := candidate
+		for i := 0; i < 6; i++ {
+			if isProjectRoot(dir) {
+				return dir
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+
+	if wd, err := os.Getwd(); err == nil {
+		return filepath.Dir(wd)
+	}
+
+	return "."
+}
+
+// isProjectRoot returns true if the directory is the root of the diff inspector project.
+func isProjectRoot(dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, "sync_diff_inspector", "main.go")); err != nil {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(dir, configFileName)); err != nil {
+		return false
+	}
+
+	return true
+}
+
+// asExitError converts the error to *exec.ExitError.
+func asExitError(err error, target **exec.ExitError) bool {
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok {
+		return false
+	}
+	*target = exitErr
+
+	return true
+}

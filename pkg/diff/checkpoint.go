@@ -233,7 +233,7 @@ func updateTableSummary(ctx context.Context, db *sql.DB, instanceID, schema, tab
 		return nil
 	}
 
-	log.Info("summary info", zap.String("instance_id", instanceID), zap.String("schema", schema), zap.String("table", table), zap.Int64("chunk num", total), zap.Int64("success num", successNum), zap.Int64("failed num", failedNum), zap.Int64("ignore num", ignoreNum))
+	log.Debug("summary info", zap.String("instance_id", instanceID), zap.String("schema", schema), zap.String("table", table), zap.Int64("chunk num", total), zap.Int64("success num", successNum), zap.Int64("failed num", failedNum), zap.Int64("ignore num", ignoreNum))
 
 	checkedNum := successNum + failedNum + ignoreNum
 	state := checkingState
@@ -261,7 +261,7 @@ func createCheckpointTable(ctx context.Context, db *sql.DB) error {
 	createSchemaSQL := fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`;", checkpointSchemaName)
 	_, err := db.ExecContext(ctx, createSchemaSQL)
 	if err != nil {
-		log.Info("create schema", zap.Error(err))
+		log.Error("create schema", zap.Error(err))
 		return errors.Trace(err)
 	}
 

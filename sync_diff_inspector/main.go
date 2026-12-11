@@ -18,7 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"time"
+	"path/filepath"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/errors"
@@ -29,7 +29,7 @@ import (
 
 func main() {
 	//初始化配置信息
-	cfg :=  NewConfig()
+	cfg := NewConfig()
 	err := cfg.Parse(os.Args[1:])
 	switch errors.Cause(err) {
 	case nil:
@@ -45,14 +45,10 @@ func main() {
 		return
 	}
 
-	l := zap.NewAtomicLevel()
-	if err := l.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
-		log.Error("invalide log level", zap.String("log level", cfg.LogLevel))
-		return
+	if err = initLogger(cfg.LogFile, cfg.LogLevel); err != nil {
+		log.Error("invalide log config", zap.String("log file", cfg.LogFile), zap.Error(err))
+		os.Exit(2)
 	}
-	log.SetLevel(l.Level())
-
-	utils.PrintInfo("sync_diff_inspector")
 
 	ok := cfg.checkConfig()
 	if !ok {
@@ -60,22 +56,42 @@ func main() {
 		return
 	}
 
-	log.Info("", zap.Stringer("config", cfg))
+	log.Debug("", zap.Stringer("config", cfg))
 
 	ctx := context.Background()
 	if !checkSyncState(ctx, cfg) {
-		log.Error("check failed!!!")
 		os.Exit(1)
 	}
-	log.Info("check pass!!!")
+}
+
+// initLogger initializes the logger by the log file and log level in the config.
+func initLogger(logFile, logLevel string) error {
+	if logFile == "" {
+		l := zap.NewAtomicLevel()
+		if err := l.UnmarshalText([]byte(logLevel)); err != nil {
+			return errors.Trace(err)
+		}
+		log.SetLevel(l.Level())
+		return nil
+	}
+
+	if err := os.MkdirAll(filepath.Dir(logFile), 0755); err != nil {
+		return errors.Trace(err)
+	}
+
+	lg, props, err := log.InitLogger(&log.Config{
+		Level: logLevel,
+		File:  log.FileLogConfig{Filename: logFile},
+	})
+	if err != nil {
+		return errors.Trace(err)
+	}
+	log.ReplaceGlobals(lg, props)
+
+	return nil
 }
 
 func checkSyncState(ctx context.Context, cfg *Config) bool {
-	beginTime := time.Now()
-	defer func() {
-		log.Info("check data finished", zap.Duration("cost", time.Since(beginTime)))
-	}()
-
 	d, err := NewDiff(ctx, cfg)
 	if err != nil {
 		log.Fatal("fail to initialize diff process", zap.Error(err))

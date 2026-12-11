@@ -17,6 +17,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"flag"
+	"io/ioutil"
 
 	"github.com/BurntSushi/toml"
 	"github.com/pingcap/errors"
@@ -30,9 +31,91 @@ import (
 const (
 	percent0   = 0
 	percent100 = 100
+
+	// defaultConfigFile is used when the `-config` flag is not specified.
+	defaultConfigFile = "diff.json"
+
+	// defaultOutDir is the default directory to save the fix sql files.
+	defaultOutDir = "sql"
 )
 
 var sourceInstanceMap map[string]interface{} = make(map[string]interface{})
+
+// DBInstance is the config of one database in the config file.
+type DBInstance struct {
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	User     string `json:"user"`
+	Password string `json:"password"`
+	Database string `json:"database"`
+}
+
+// Valid returns true if the database's config is valide.
+func (d *DBInstance) Valid(name string) bool {
+	if d.Host == "" || d.Port == 0 || d.Database == "" {
+		log.Error("host, port and database must be specified", zap.String("database", name))
+		return false
+	}
+
+	return true
+}
+
+// toDBConfig converts the config to dbutil.DBConfig.
+func (d *DBInstance) toDBConfig() dbutil.DBConfig {
+	return dbutil.DBConfig{
+		Host:     d.Host,
+		Port:     d.Port,
+		User:     d.User,
+		Password: d.Password,
+		Schema:   d.Database,
+	}
+}
+
+// Scripts defines which kinds of sql should be generated.
+type Scripts struct {
+	Insert bool `json:"insert"`
+	Update bool `json:"update"`
+	Delete bool `json:"delete"`
+}
+
+// FileConfig is the config which is loaded from the json config file.
+type FileConfig struct {
+	// the directory to save the sql files
+	OutDir string `json:"outDir"`
+
+	// the file to save the log
+	LogFile string `json:"logFile"`
+
+	// source database
+	Source DBInstance `json:"source"`
+
+	// target database
+	Target DBInstance `json:"target"`
+
+	// tables need to be checked
+	IncludeTable []string `json:"includeTable"`
+
+	// columns be ignored, will not check this column's data
+	IgnoreColumns []string `json:"ignoreColumns"`
+
+	// which kinds of sql should be generated
+	Scripts Scripts `json:"scripts"`
+
+	// the options below are pointers so that the flags keep their default value
+	// when the config file doesn't specify them.
+
+	// size of one chunk, 0 or absent means use the flag's value
+	ChunkSize *int `json:"chunk-size"`
+
+	// how many goroutines are created to check data, 0 or absent means use the flag's value
+	CheckThreadCount *int `json:"check-thread-count"`
+
+	// compare the data by checksum before checking the rows
+	UseChecksum *bool `json:"use-checksum"`
+
+	// continue the check from the latest checkpoint
+	UseCheckpoint *bool `json:"use-checkpoint"`
+}
 
 // DBConfig is the config of database, and keep the connection.
 type DBConfig struct {
@@ -179,9 +262,6 @@ type Config struct {
 	// set true if just want compare data by checksum, will skip select data when checksum is not equal.
 	OnlyUseChecksum bool `toml:"only-use-checksum" json:"only-use-checksum"`
 
-	// the name of the file which saves sqls used to fix different data
-	FixSQLFile string `toml:"fix-sql-file" json:"fix-sql-file"`
-
 	// the tables to be checked
 	Tables []*CheckTables `toml:"check-tables" json:"check-tables"`
 
@@ -200,6 +280,18 @@ type Config struct {
 	// set true will continue check from the latest checkpoint
 	UseCheckpoint bool `toml:"use-checkpoint" json:"use-checkpoint"`
 
+	// the directory to save the fix sql files, every kind of sql is saved in a single file
+	OutDir string `toml:"out-dir" json:"out-dir"`
+
+	// the file to save the log
+	LogFile string `toml:"log-file" json:"log-file"`
+
+	// columns be ignored for all the checked tables
+	IgnoreColumns []string `toml:"ignore-columns" json:"ignore-columns"`
+
+	// which kinds of sql should be generated
+	Scripts Scripts `toml:"scripts" json:"scripts"`
+
 	// config file
 	ConfigFile string
 
@@ -213,13 +305,12 @@ func NewConfig() *Config {
 	cfg.FlagSet = flag.NewFlagSet("diff", flag.ContinueOnError)
 	fs := cfg.FlagSet
 
-	fs.StringVar(&cfg.ConfigFile, "config", "", "Config file")
+	fs.StringVar(&cfg.ConfigFile, "config", defaultConfigFile, "Config file")
 	fs.StringVar(&cfg.LogLevel, "L", "info", "log level: debug, info, warn, error, fatal")
 	fs.IntVar(&cfg.ChunkSize, "chunk-size", 1000, "diff check chunk size")
 	fs.IntVar(&cfg.Sample, "sample", 100, "the percent of sampling check")
 	fs.IntVar(&cfg.CheckThreadCount, "check-thread-count", 1, "how many goroutines are created to check data")
 	fs.BoolVar(&cfg.UseChecksum, "use-checksum", true, "set false if want to comapre the data directly")
-	fs.StringVar(&cfg.FixSQLFile, "fix-sql-file", "fix.sql", "the name of the file which saves sqls used to fix different data")
 	fs.BoolVar(&cfg.PrintVersion, "V", false, "print version of sync_diff_inspector")
 	fs.BoolVar(&cfg.IgnoreDataCheck, "ignore-data-check", false, "ignore check table's data")
 	fs.BoolVar(&cfg.IgnoreStructCheck, "ignore-struct-check", false, "ignore check table's struct")
@@ -265,10 +356,75 @@ func (c *Config) String() string {
 	return string(cfg)
 }
 
-// configFromFile loads config from file.
+// configFromFile loads config from file, the json config file is preferred,
+// and the toml config file is also supported.
 func (c *Config) configFromFile(path string) error {
-	_, err := toml.DecodeFile(path, c)
-	return errors.Trace(err)
+	content, err := ioutil.ReadFile(path)
+	if err != nil {
+		return errors.Trace(err)
+	}
+
+	fileCfg := &FileConfig{}
+	if err = json.Unmarshal(content, fileCfg); err == nil && fileCfg.Source.Host != "" {
+		return errors.Trace(c.adjustFileConfig(fileCfg))
+	}
+
+	// fall back to the toml config file
+	if _, err = toml.Decode(string(content), c); err != nil {
+		return errors.Annotatef(err, "load config file %s failed, it should be a json or toml file", path)
+	}
+
+	return nil
+}
+
+// adjustFileConfig converts the json config to the config used by the inspector.
+func (c *Config) adjustFileConfig(fileCfg *FileConfig) error {
+	if !fileCfg.Source.Valid("source") || !fileCfg.Target.Valid("target") {
+		return errors.New("invalid database config, host, port and database must be specified")
+	}
+
+	c.SourceDBCfg = []DBConfig{{
+		DBConfig:   fileCfg.Source.toDBConfig(),
+		InstanceID: "source",
+	}}
+	c.TargetDBCfg = DBConfig{
+		DBConfig:   fileCfg.Target.toDBConfig(),
+		InstanceID: "target",
+	}
+
+	// the tables are checked in the target database, the source tables are found by the table rule.
+	c.Tables = []*CheckTables{{
+		Schema: fileCfg.Target.Database,
+		Tables: fileCfg.IncludeTable,
+	}}
+
+	// source and target use different database name, need a table rule to map them.
+	if fileCfg.Source.Database != "" && fileCfg.Source.Database != fileCfg.Target.Database {
+		c.TableRules = []*router.TableRule{{
+			SchemaPattern: fileCfg.Source.Database,
+			TargetSchema:  fileCfg.Target.Database,
+		}}
+	}
+
+	c.IgnoreColumns = fileCfg.IgnoreColumns
+	c.Scripts = fileCfg.Scripts
+	c.LogFile = fileCfg.LogFile
+	c.OutDir = fileCfg.OutDir
+
+	if fileCfg.ChunkSize != nil && *fileCfg.ChunkSize > 0 {
+		c.ChunkSize = *fileCfg.ChunkSize
+	}
+	if fileCfg.CheckThreadCount != nil && *fileCfg.CheckThreadCount > 0 {
+		c.CheckThreadCount = *fileCfg.CheckThreadCount
+	}
+	if fileCfg.UseChecksum != nil {
+		c.UseChecksum = *fileCfg.UseChecksum
+	}
+	if fileCfg.UseCheckpoint != nil {
+		c.UseCheckpoint = *fileCfg.UseCheckpoint
+	}
+
+	return nil
 }
 
 func (c *Config) checkConfig() bool {
@@ -306,22 +462,32 @@ func (c *Config) checkConfig() bool {
 		return false
 	}
 
+	for _, schemaTables := range c.Tables {
+		if len(schemaTables.Tables) == 0 {
+			log.Error("must specify check tables, `includeTable` can't be empty")
+			return false
+		}
+		for _, table := range schemaTables.Tables {
+			if table == "" {
+				log.Error("table's name in `includeTable` can't be empty")
+				return false
+			}
+		}
+	}
+
 	for _, tableCfg := range c.TableCfgs {
 		if !tableCfg.Valid() {
 			return false
 		}
 	}
 
-	if c.OnlyUseChecksum {
-		if !c.UseChecksum {
-			log.Error("need set use-checksum = true")
-			return false
-		}
-	} else {
-		if len(c.FixSQLFile) == 0 {
-			log.Warn("fix-sql-file is invalid, will use default value 'fix.sql'")
-			c.FixSQLFile = "fix.sql"
-		}
+	if c.OnlyUseChecksum && !c.UseChecksum {
+		log.Error("need set use-checksum = true")
+		return false
+	}
+
+	if c.OutDir == "" {
+		c.OutDir = defaultOutDir
 	}
 
 	return true

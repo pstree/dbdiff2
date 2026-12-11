@@ -77,14 +77,14 @@ func (r *Report) Print() {
 		table's data equal
 	*/
 
-	log.Info("check result summary", zap.Int32("check passed num", r.PassNum), zap.Int32("check failed num", r.FailedNum))
+	log.Debug("check result summary", zap.Int32("check passed num", r.PassNum), zap.Int32("check failed num", r.FailedNum))
 
 	for schema, tableMap := range r.TableResults {
 		for table, result := range tableMap {
 			if result.MeetError != nil {
 				log.Error("table check result", zap.String("schema", schema), zap.String("table", table), zap.String("meet error", result.MeetError.Error()))
 			} else {
-				log.Info("table check result", zap.String("schema", schema), zap.String("table", table), zap.Bool("struct equal", result.StructEqual), zap.Bool("data equal", result.DataEqual))
+				log.Debug("table check result", zap.String("schema", schema), zap.String("table", table), zap.Bool("struct equal", result.StructEqual), zap.Bool("data equal", result.DataEqual))
 			}
 		}
 	}

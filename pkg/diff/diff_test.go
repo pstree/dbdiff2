@@ -48,39 +48,39 @@ func (*testDiffSuite) TestGenerateSQLs(c *C) {
 		"id_gen":      {Data: []byte("2"), IsNull: false}, // generated column should not be contained in fix sql
 	}
 
-	replaceSQL := generateDML("replace", rowsData, tableInfo, "diff_test")
-	deleteSQL := generateDML("delete", rowsData, tableInfo, "diff_test")
-	c.Assert(replaceSQL, Equals, "REPLACE INTO `diff_test`.`atest`(`id`,`name`,`birthday`,`update_time`,`money`) VALUES (1,'xxx','2018-01-01 00:00:00','10:10:10',11.1111);")
-	c.Assert(deleteSQL, Equals, "DELETE FROM `diff_test`.`atest` WHERE `id` = 1 AND `name` = 'xxx' AND `birthday` = '2018-01-01 00:00:00' AND `update_time` = '10:10:10' AND `money` = 11.1111;")
+	replaceSQL := generateDML("insert", rowsData, tableInfo)
+	deleteSQL := generateDML("delete", rowsData, tableInfo)
+	c.Assert(replaceSQL, Equals, "INSERT INTO `atest`(`id`,`name`,`birthday`,`update_time`,`money`) VALUES (1,'xxx','2018-01-01 00:00:00','10:10:10',11.1111);")
+	c.Assert(deleteSQL, Equals, "DELETE FROM `atest` WHERE `id` = 1 AND `name` = 'xxx' AND `birthday` = '2018-01-01 00:00:00' AND `update_time` = '10:10:10' AND `money` = 11.1111;")
 
 	// test the unique key
 	createTableSQL2 := "CREATE TABLE `diff_test`.`atest` (`id` int(24), `name` varchar(24), `birthday` datetime, `update_time` time, `money` decimal(20,2), unique key(`id`, `name`))"
 	tableInfo2, err := dbutil.GetTableInfoBySQL(createTableSQL2, "")
 	c.Assert(err, IsNil)
-	replaceSQL = generateDML("replace", rowsData, tableInfo2, "diff_test")
-	deleteSQL = generateDML("delete", rowsData, tableInfo2, "diff_test")
-	c.Assert(replaceSQL, Equals, "REPLACE INTO `diff_test`.`atest`(`id`,`name`,`birthday`,`update_time`,`money`) VALUES (1,'xxx','2018-01-01 00:00:00','10:10:10',11.1111);")
-	c.Assert(deleteSQL, Equals, "DELETE FROM `diff_test`.`atest` WHERE `id` = 1 AND `name` = 'xxx' AND `birthday` = '2018-01-01 00:00:00' AND `update_time` = '10:10:10' AND `money` = 11.1111;")
+	replaceSQL = generateDML("insert", rowsData, tableInfo2)
+	deleteSQL = generateDML("delete", rowsData, tableInfo2)
+	c.Assert(replaceSQL, Equals, "INSERT INTO `atest`(`id`,`name`,`birthday`,`update_time`,`money`) VALUES (1,'xxx','2018-01-01 00:00:00','10:10:10',11.1111);")
+	c.Assert(deleteSQL, Equals, "DELETE FROM `atest` WHERE `id` = 1 AND `name` = 'xxx' AND `birthday` = '2018-01-01 00:00:00' AND `update_time` = '10:10:10' AND `money` = 11.1111;")
 
 	// test value is nil
 	rowsData["name"] = &dbutil.ColumnData{Data: []byte(""), IsNull: true}
-	replaceSQL = generateDML("replace", rowsData, tableInfo, "diff_test")
-	deleteSQL = generateDML("delete", rowsData, tableInfo, "diff_test")
-	c.Assert(replaceSQL, Equals, "REPLACE INTO `diff_test`.`atest`(`id`,`name`,`birthday`,`update_time`,`money`) VALUES (1,NULL,'2018-01-01 00:00:00','10:10:10',11.1111);")
-	c.Assert(deleteSQL, Equals, "DELETE FROM `diff_test`.`atest` WHERE `id` = 1 AND `name` is NULL AND `birthday` = '2018-01-01 00:00:00' AND `update_time` = '10:10:10' AND `money` = 11.1111;")
+	replaceSQL = generateDML("insert", rowsData, tableInfo)
+	deleteSQL = generateDML("delete", rowsData, tableInfo)
+	c.Assert(replaceSQL, Equals, "INSERT INTO `atest`(`id`,`name`,`birthday`,`update_time`,`money`) VALUES (1,NULL,'2018-01-01 00:00:00','10:10:10',11.1111);")
+	c.Assert(deleteSQL, Equals, "DELETE FROM `atest` WHERE `id` = 1 AND `name` is NULL AND `birthday` = '2018-01-01 00:00:00' AND `update_time` = '10:10:10' AND `money` = 11.1111;")
 
 	rowsData["id"] = &dbutil.ColumnData{Data: []byte(""), IsNull: true}
-	replaceSQL = generateDML("replace", rowsData, tableInfo, "diff_test")
-	deleteSQL = generateDML("delete", rowsData, tableInfo, "diff_test")
-	c.Assert(replaceSQL, Equals, "REPLACE INTO `diff_test`.`atest`(`id`,`name`,`birthday`,`update_time`,`money`) VALUES (NULL,NULL,'2018-01-01 00:00:00','10:10:10',11.1111);")
-	c.Assert(deleteSQL, Equals, "DELETE FROM `diff_test`.`atest` WHERE `id` is NULL AND `name` is NULL AND `birthday` = '2018-01-01 00:00:00' AND `update_time` = '10:10:10' AND `money` = 11.1111;")
+	replaceSQL = generateDML("insert", rowsData, tableInfo)
+	deleteSQL = generateDML("delete", rowsData, tableInfo)
+	c.Assert(replaceSQL, Equals, "INSERT INTO `atest`(`id`,`name`,`birthday`,`update_time`,`money`) VALUES (NULL,NULL,'2018-01-01 00:00:00','10:10:10',11.1111);")
+	c.Assert(deleteSQL, Equals, "DELETE FROM `atest` WHERE `id` is NULL AND `name` is NULL AND `birthday` = '2018-01-01 00:00:00' AND `update_time` = '10:10:10' AND `money` = 11.1111;")
 
 	// test value with "'"
 	rowsData["name"] = &dbutil.ColumnData{Data: []byte("a'a"), IsNull: false}
-	replaceSQL = generateDML("replace", rowsData, tableInfo, "diff_test")
-	deleteSQL = generateDML("delete", rowsData, tableInfo, "diff_test")
-	c.Assert(replaceSQL, Equals, "REPLACE INTO `diff_test`.`atest`(`id`,`name`,`birthday`,`update_time`,`money`) VALUES (NULL,'a\\'a','2018-01-01 00:00:00','10:10:10',11.1111);")
-	c.Assert(deleteSQL, Equals, "DELETE FROM `diff_test`.`atest` WHERE `id` is NULL AND `name` = 'a\\'a' AND `birthday` = '2018-01-01 00:00:00' AND `update_time` = '10:10:10' AND `money` = 11.1111;")
+	replaceSQL = generateDML("insert", rowsData, tableInfo)
+	deleteSQL = generateDML("delete", rowsData, tableInfo)
+	c.Assert(replaceSQL, Equals, "INSERT INTO `atest`(`id`,`name`,`birthday`,`update_time`,`money`) VALUES (NULL,'a\\'a','2018-01-01 00:00:00','10:10:10',11.1111);")
+	c.Assert(deleteSQL, Equals, "DELETE FROM `atest` WHERE `id` is NULL AND `name` = 'a\\'a' AND `birthday` = '2018-01-01 00:00:00' AND `update_time` = '10:10:10' AND `money` = 11.1111;")
 }
 
 func (t *testDiffSuite) TestDiff(c *C) {
@@ -194,7 +194,7 @@ func testStructEqual(ctx context.Context, conn *sql.DB, c *C) {
 		c.Assert(err, IsNil)
 
 		tableDiff := createTableDiff(conn, "diff_test", []string{sourceInfo.Name.O}, targetInfo.Name.O)
-		structEqual, _, err := tableDiff.Equal(context.Background(), func(sql string) error {
+		structEqual, _, err := tableDiff.Equal(context.Background(), func(_ DMLType, sql string) error {
 			fmt.Println(sql)
 			return nil
 		})
@@ -220,7 +220,7 @@ func testDataEqual(ctx context.Context, conn *sql.DB, schema string, sourceTable
 
 	// compare data, should be equal
 	fixSqls := make([]string, 0, 10)
-	writeSqls := func(sql string) error {
+	writeSqls := func(_ DMLType, sql string) error {
 		fixSqls = append(fixSqls, sql)
 		return nil
 	}

@@ -14,9 +14,7 @@ Usage of sync_diff_inspector:
   -chunk-size int
         diff check chunk size (default 1000)
   -config string
-        Config file
-  -fix-sql-file string
-        the name of the file which saves sqls used to fix different data (default "fix.sql")
+        Config file (default "diff.json")
   -sample int
         the percent of sampling check (default 100)
   -source-snapshot string

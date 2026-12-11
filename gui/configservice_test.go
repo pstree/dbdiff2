@@ -1,0 +1,157 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestFindProjectRoot(t *testing.T) {
+	root := findProjectRoot()
+	if !isProjectRoot(root) {
+		t.Fatalf("project root not found, got %q", root)
+	}
+}
+
+func TestParseTableStats(t *testing.T) {
+	lines := []string{
+		`[2026/12/11 10:45:36.441 +08:00] [INFO] [diff.go:544] ["表：` + "`ztlj_hub`.`test`" + ` 新增 1 行 修改 2 行 删除 3 行 耗时 0h0m2s"]`,
+		"[INFO] nothing to do",
+	}
+
+	stats := parseTableStats(lines)
+	if len(stats) != 1 {
+		t.Fatalf("expect 1 stat, got %d", len(stats))
+	}
+	stat := stats[0]
+	if stat.Insert != 1 || stat.Update != 2 || stat.Delete != 3 || stat.Cost != "0h0m2s" {
+		t.Fatalf("unexpected stat: %+v", stat)
+	}
+	if !strings.Contains(stat.Table, "ztlj_hub") {
+		t.Fatalf("unexpected table: %q", stat.Table)
+	}
+}
+
+func TestFormatCost(t *testing.T) {
+	if got := formatCost(3723 * 1e9); got != "1h2m3s" {
+		t.Fatalf("unexpected cost: %s", got)
+	}
+}
+
+func TestLoadAndSaveConfig(t *testing.T) {
+	service := NewConfigService()
+
+	cfg, err := service.LoadConfig()
+	if err != nil {
+		t.Fatalf("load config failed: %v", err)
+	}
+	if cfg.Source.Database == "" {
+		t.Fatalf("expect the database of the source config, got %+v", cfg.Source)
+	}
+
+	cfg.OutDir = "sql"
+	path, err := service.SaveConfig(*cfg)
+	if err != nil {
+		t.Fatalf("save config failed: %v", err)
+	}
+	if !strings.HasSuffix(path, configFileName) {
+		t.Fatalf("unexpected config path: %s", path)
+	}
+
+	cfg.IncludeTable = []string{}
+	if _, err = service.SaveConfig(*cfg); err == nil {
+		t.Fatalf("expect an error when includeTable is empty")
+	}
+}
+
+func TestRunDiff(t *testing.T) {
+	service := NewConfigService()
+	cfg, err := service.LoadConfig()
+	if err != nil {
+		t.Fatalf("load config failed: %v", err)
+	}
+	if len(cfg.IncludeTable) == 0 {
+		t.Skip("no table to check")
+	}
+
+	result, err := service.RunDiff(*cfg)
+	if err != nil {
+		t.Fatalf("run diff failed: %v", err)
+	}
+
+	if len(result.Tables) == 0 {
+		t.Fatalf("expect the table statistics, got 0")
+	}
+	hasSQL := false
+	for _, entry := range result.SQL.Tables {
+		for _, preview := range []SQLPreview{entry.Insert, entry.Update, entry.Delete} {
+			if preview.Lines > 0 {
+				hasSQL = true
+			}
+			if strings.Contains(preview.Content, "`ztlj_hub`.`test`") {
+				t.Fatalf("schema name should not be in the sql: %s", preview.Content)
+			}
+		}
+	}
+	if !hasSQL {
+		t.Logf("the source and target data are equal, exit code %d", result.ExitCode)
+	}
+}
+
+func TestReadSQLPreview(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "t_insert.sql")
+
+	var builder strings.Builder
+	total := sqlPreviewLines + 25
+	for i := 0; i < total; i++ {
+		builder.WriteString(fmt.Sprintf("INSERT INTO `t` VALUES (%d);\n", i))
+	}
+	if err := os.WriteFile(path, []byte(builder.String()), 0644); err != nil {
+		t.Fatalf("write sql file failed: %v", err)
+	}
+
+	preview := readSQLPreview(path)
+	if preview.Lines != total {
+		t.Fatalf("expect %d lines, got %d", total, preview.Lines)
+	}
+	if !preview.Truncated {
+		t.Fatalf("expect the preview to be truncated")
+	}
+	if got := strings.Count(preview.Content, "\n"); got != sqlPreviewLines {
+		t.Fatalf("expect %d lines of content, got %d", sqlPreviewLines, got)
+	}
+}
+
+func TestApplyConfigDefaults(t *testing.T) {
+	cfg := loadTestConfig(t, `{"outDir":"sql"}`)
+	if cfg.ChunkSize != defaultChunkSize || cfg.CheckThreadCount != defaultCheckThreadCount {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+	if !cfg.UseChecksum || !cfg.UseCheckpoint {
+		t.Fatalf("checksum and checkpoint should be enabled by default: %+v", cfg)
+	}
+
+	cfg = loadTestConfig(t, `{"chunk-size":1000,"check-thread-count":2,"use-checksum":false,"use-checkpoint":false}`)
+	if cfg.ChunkSize != 1000 || cfg.CheckThreadCount != 2 {
+		t.Fatalf("the values of the config file should be kept: %+v", cfg)
+	}
+	if cfg.UseChecksum || cfg.UseCheckpoint {
+		t.Fatalf("the explicit false of the config file should be kept: %+v", cfg)
+	}
+}
+
+// loadTestConfig parses the content like loadConfigFile does.
+func loadTestConfig(t *testing.T, content string) *DiffConfig {
+	t.Helper()
+
+	cfg := &DiffConfig{}
+	if err := json.Unmarshal([]byte(content), cfg); err != nil {
+		t.Fatalf("unmarshal config failed: %v", err)
+	}
+	applyConfigDefaults(cfg, []byte(content))
+
+	return cfg
+}

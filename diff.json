@@ -1,0 +1,52 @@
+{
+  "outDir": "sql",
+  "logFile": "log/ndsdiff.log",
+  "source": {
+    "host": "192.168.3.159",
+    "port": 3306,
+    "user": "root",
+    "password": "root",
+    "database": "ztlj_56os"
+  },
+  "target": {
+    "host": "192.168.3.159",
+    "port": 3306,
+    "user": "root",
+    "password": "root",
+    "database": "ztlj_hub"
+  },
+  "includeTable": [
+    "test",
+    "test2"
+  ],
+  "ignoreColumns": [
+    "audit_date",
+    "create_by",
+    "create_date",
+    "create_time",
+    "confirm_time",
+    "data_change_time",
+    "domestic_departure_date",
+    "domestic_arrive_date",
+    "earthing_date",
+    "enter_station_date",
+    "file_date",
+    "initiate_date",
+    "inspect_box_date",
+    "operate_time",
+    "operation_date",
+    "sign_up_date",
+    "update_by",
+    "update_date",
+    "update_time"
+  ],
+  "scripts": {
+    "insert": true,
+    "update": true,
+    "delete": true
+  },
+  "chunk-size": 5000,
+  "check-thread-count": 8,
+  "use-checksum": true,
+  "use-checkpoint": true
+}

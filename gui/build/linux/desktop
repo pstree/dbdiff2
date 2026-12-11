@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Name=DB Diff
+Comment=MySQL data diff inspector
+# The Exec line includes %u to pass the URL to the application
+Exec=/usr/local/bin/dbdiff-gui %u
+Terminal=false
+Type=Application
+Icon=dbdiff-gui
+Categories=Utility;
+StartupWMClass=dbdiff-gui
+
+ 
