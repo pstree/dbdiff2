@@ -147,6 +147,19 @@ type ConfigService struct {
 	lastLogs   []string
 	// hub forwards the events to the browsers which are connected to the web server.
 	hub *eventHub
+	// webMu serializes the browser access toggling, it is not shared with the
+	// lock of the compare task.
+	webMu sync.Mutex
+	// webSrv is the browser server, it is nil until main injects the transport.
+	webSrv webServer
+}
+
+// webServer is the browser server the service toggles, it is an interface so the
+// toggle logic can be tested without listening on a port.
+type webServer interface {
+	Enable() error
+	Disable() error
+	Enabled() bool
 }
 
 // NewConfigService creates the service and resolves the program paths.
@@ -214,6 +227,49 @@ func pickCLIPath(workDir string) string {
 // SetApp saves the application, it is used to emit events.
 func (s *ConfigService) SetApp(app *application.App) {
 	s.app = app
+}
+
+// setWebServer saves the browser server which the toggle drives. It is not
+// exported, otherwise the wails bindings would expose it to the frontend.
+func (s *ConfigService) setWebServer(srv webServer) {
+	s.webMu.Lock()
+	s.webSrv = srv
+	s.webMu.Unlock()
+}
+
+// WebStatus reports whether the browser access is on.
+func (s *ConfigService) WebStatus() bool {
+	s.webMu.Lock()
+	defer s.webMu.Unlock()
+
+	if s.webSrv == nil {
+		return false
+	}
+
+	return s.webSrv.Enabled()
+}
+
+// ToggleWeb switches the browser access and returns the new status, the access
+// is off by default and is never restored on startup.
+func (s *ConfigService) ToggleWeb() (bool, error) {
+	s.webMu.Lock()
+	defer s.webMu.Unlock()
+
+	if s.webSrv == nil {
+		return false, fmt.Errorf("web 服务未初始化")
+	}
+	if s.webSrv.Enabled() {
+		if err := s.webSrv.Disable(); err != nil {
+			return false, fmt.Errorf("关闭浏览器访问失败: %v", err)
+		}
+
+		return false, nil
+	}
+	if err := s.webSrv.Enable(); err != nil {
+		return false, fmt.Errorf("开启浏览器访问失败: %v", err)
+	}
+
+	return true, nil
 }
 
 // Info returns the paths which are used by the application.

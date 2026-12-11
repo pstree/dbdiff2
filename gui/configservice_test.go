@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -61,6 +62,65 @@ func TestPickCLIPath(t *testing.T) {
 	// 取不到工作目录时退回裸文件名
 	if got := pickCLIPath(""); got != cliBinaryName {
 		t.Fatalf("expect the bare cli name, got %q", got)
+	}
+}
+
+type stubWebServer struct {
+	enabled  bool
+	failNext bool
+}
+
+func (s *stubWebServer) Enable() error {
+	if s.failNext {
+		s.failNext = false
+		return errors.New("port busy")
+	}
+	s.enabled = true
+
+	return nil
+}
+
+func (s *stubWebServer) Disable() error {
+	s.enabled = false
+
+	return nil
+}
+
+func (s *stubWebServer) Enabled() bool {
+	return s.enabled
+}
+
+func TestToggleWeb(t *testing.T) {
+	service := &ConfigService{}
+	if service.WebStatus() {
+		t.Fatal("expect disabled without a web server")
+	}
+	if _, err := service.ToggleWeb(); err == nil {
+		t.Fatal("expect an error without a web server")
+	}
+
+	stub := &stubWebServer{}
+	service.setWebServer(stub)
+	if service.WebStatus() {
+		t.Fatal("expect disabled by default")
+	}
+	if on, err := service.ToggleWeb(); err != nil || !on {
+		t.Fatalf("expect enabled, got %v %v", on, err)
+	}
+	if !service.WebStatus() {
+		t.Fatal("expect the enabled status")
+	}
+	if on, err := service.ToggleWeb(); err != nil || on {
+		t.Fatalf("expect disabled, got %v %v", on, err)
+	}
+
+	// 开启失败时状态保持关闭，错误交给前端
+	stub.failNext = true
+	if _, err := service.ToggleWeb(); err == nil {
+		t.Fatal("expect the enable error")
+	}
+	if service.WebStatus() {
+		t.Fatal("expect still disabled after a failed enable")
 	}
 }
 

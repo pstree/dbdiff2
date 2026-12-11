@@ -17,6 +17,8 @@ func init() {
 
 func main() {
 	service := NewConfigService()
+	transport := newWebTransport(service.hub)
+	service.setWebServer(transport)
 
 	app := application.New(application.Options{
 		Name:        "DB Diff",
@@ -24,8 +26,8 @@ func main() {
 		Services: []application.Service{
 			application.NewService(service),
 		},
-		// 同一个前端与 IPC 也通过 http 提供，浏览器可以访问 18066 端口
-		Transport: newWebTransport(service.hub),
+		// 同一个前端与 IPC 也通过 http 提供，浏览器访问默认关闭，由界面开关启动
+		Transport: transport,
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
 		},
