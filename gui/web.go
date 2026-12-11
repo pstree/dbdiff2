@@ -41,8 +41,8 @@ type webTransport struct {
 	// assets is the handler of the frontend, it is set by wails before the
 	// browser server can be started.
 	assets http.Handler
-	// addr is the listen address of the browser server, ":18066" by default and
-	// replaced by a free port in the tests.
+	// addr is the listen address of the browser server, it listens on every
+	// interface by default and is replaced by a free port in the tests.
 	addr     string
 	listener net.Listener
 	server   *http.Server
@@ -53,7 +53,7 @@ func newWebTransport(hub *eventHub) *webTransport {
 	return &webTransport{
 		ipc:  application.NewHTTPTransport(),
 		hub:  hub,
-		addr: fmt.Sprintf(":%d", webPort),
+		addr: fmt.Sprintf("0.0.0.0:%d", webPort),
 	}
 }
 
@@ -103,7 +103,17 @@ func (t *webTransport) Enable() error {
 		return fmt.Errorf("前端资源尚未就绪，无法开启浏览器访问")
 	}
 
-	listener, err := net.Listen("tcp", t.addr)
+	// an ipv4 address is listened on ipv4 only, otherwise "0.0.0.0" would be
+	// turned into the ipv6 wildcard by the tcp network and lsof would report
+	// ":::18066" instead of the address the user asked for.
+	network := "tcp"
+	if host, _, err := net.SplitHostPort(t.addr); err == nil {
+		if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
+			network = "tcp4"
+		}
+	}
+
+	listener, err := net.Listen(network, t.addr)
 	if err != nil {
 		return fmt.Errorf("监听 %s 失败: %v", t.addr, err)
 	}
@@ -117,7 +127,7 @@ func (t *webTransport) Enable() error {
 			fmt.Fprintf(os.Stderr, "web access stopped: %v\n", err)
 		}
 	}()
-	fmt.Fprintf(os.Stdout, "web access is available at http://%s\n", listener.Addr())
+	fmt.Fprintf(os.Stdout, "web access is available at http://%s (localhost: http://localhost:%d)\n", listener.Addr(), webPort)
 
 	return nil
 }
