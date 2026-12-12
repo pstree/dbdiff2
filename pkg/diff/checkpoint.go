@@ -256,6 +256,45 @@ func updateTableSummary(ctx context.Context, db *sql.DB, instanceID, schema, tab
 	return nil
 }
 
+// CheckpointUsable reports whether the checkpoint can be used without any write attempt:
+// the tables must already exist and the account must be allowed to update them. Only
+// information_schema is queried, so a read only account never triggers a DDL or a DML.
+func CheckpointUsable(ctx context.Context, db *sql.DB) error {
+	var tables int
+	err := db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN (?, ?)",
+		checkpointSchemaName, summaryTableName, chunkTableName).Scan(&tables)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if tables < 2 {
+		return errors.Errorf("checkpoint tables `%s`.`%s` and `%s`.`%s` don't exist",
+			checkpointSchemaName, summaryTableName, checkpointSchemaName, chunkTableName)
+	}
+
+	// the privilege views only list the privileges of the current user, so this check
+	// tells whether the checkpoint can be written without trying it.
+	var writable int
+	err = db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE IN ('INSERT', 'UPDATE')").Scan(&writable)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if writable == 0 {
+		err = db.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM information_schema.SCHEMA_PRIVILEGES WHERE TABLE_SCHEMA = ? AND PRIVILEGE_TYPE IN ('INSERT', 'UPDATE')",
+			checkpointSchemaName).Scan(&writable)
+		if err != nil {
+			return errors.Trace(err)
+		}
+	}
+	if writable == 0 {
+		return errors.Errorf("no INSERT/UPDATE privilege on schema %s", checkpointSchemaName)
+	}
+
+	return nil
+}
+
 // createCheckpointTable creates checkpoint tables, include `summary` and `chunk`
 func createCheckpointTable(ctx context.Context, db *sql.DB) error {
 	createSchemaSQL := fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`;", checkpointSchemaName)

@@ -93,6 +93,23 @@ func (*testDBSuite) TestTable(c *C) {
 	}
 }
 
+// MySQL 8.0.30+ prints charset utf8 as utf8mb3 in SHOW CREATE TABLE output,
+// the bundled parser must still be able to read it.
+func (*testDBSuite) TestTableWithUTF8MB3Alias(c *C) {
+	createTableSQL := "CREATE TABLE `t_utf8mb3` (`utf8mb3` varchar(10) CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci NOT NULL, " +
+		"`name` varchar(24) DEFAULT NULL, PRIMARY KEY (`utf8mb3`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_bin"
+	tableInfo, err := GetTableInfoBySQL(createTableSQL, "")
+	c.Assert(err, IsNil)
+	c.Assert(tableInfo.Charset, Equals, "utf8")
+	c.Assert(tableInfo.Collate, Equals, "utf8_bin")
+	c.Assert(tableInfo.Name.O, Equals, "t_utf8mb3")
+	c.Assert(tableInfo.Columns[0].Name.O, Equals, "utf8mb3")
+
+	// identifiers inside backticks must not be rewritten
+	normalized := NormalizeCharsetAlias("CREATE TABLE `utf8mb3` (`a` int) DEFAULT CHARSET=utf8mb3")
+	c.Assert(normalized, Equals, "CREATE TABLE `utf8mb3` (`a` int) DEFAULT CHARSET=utf8")
+}
+
 func (*testDBSuite) TestTableStructEqual(c *C) {
 	createTableSQL1 := "CREATE TABLE `test`.`atest` (`id` int(24), `name` varchar(24), `birthday` datetime, `update_time` time, `money` decimal(20,2), primary key(`id`))"
 	tableInfo1, err := GetTableInfoBySQL(createTableSQL1, "")

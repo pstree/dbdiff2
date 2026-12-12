@@ -37,6 +37,42 @@ func GetTableInfo(ctx context.Context, db *sql.DB, schemaName string, tableName 
 	return GetTableInfoBySQL(createTableSQL, sqlMode)
 }
 
+// NormalizeCharsetAlias rewrites charset names which the bundled parser (2020) does not
+// know but newer MySQL versions emit. utf8mb3 is the alias MySQL 8.0.30+ uses for utf8 in
+// SHOW CREATE TABLE output, and both spellings stand for the same 3-byte charset and
+// collations (utf8mb3_general_ci == utf8_general_ci). Occurrences inside backtick quoted
+// identifiers are kept untouched.
+func NormalizeCharsetAlias(sql string) string {
+	const from, to = "utf8mb3", "utf8"
+	if !strings.Contains(strings.ToLower(sql), from) {
+		return sql
+	}
+
+	var b strings.Builder
+	b.Grow(len(sql))
+
+	inQuote := false
+	for i := 0; i < len(sql); {
+		if sql[i] == '`' {
+			inQuote = !inQuote
+			b.WriteByte(sql[i])
+			i++
+			continue
+		}
+
+		if !inQuote && len(sql)-i >= len(from) && strings.EqualFold(sql[i:i+len(from)], from) {
+			b.WriteString(to)
+			i += len(from)
+			continue
+		}
+
+		b.WriteByte(sql[i])
+		i++
+	}
+
+	return b.String()
+}
+
 // GetTableInfoBySQL returns table information by given create table sql.
 func GetTableInfoBySQL(createTableSQL string, sqlMode string) (table *model.TableInfo, err error) {
 	parser2, err := GetParser(sqlMode)
@@ -44,7 +80,7 @@ func GetTableInfoBySQL(createTableSQL string, sqlMode string) (table *model.Tabl
 		return nil, errors.Trace(err)
 	}
 
-	stmt, err := parser2.ParseOneStmt(createTableSQL, "", "")
+	stmt, err := parser2.ParseOneStmt(NormalizeCharsetAlias(createTableSQL), "", "")
 	if err != nil {
 		return nil, errors.Trace(err)
 	}

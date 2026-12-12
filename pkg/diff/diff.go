@@ -123,6 +123,11 @@ type TableDiff struct {
 	// 1 means true, 0 means false
 	checkpointLoaded int32
 
+	// checkpointOff is set when the checkpoint must not be touched, either because it is
+	// disabled by the config or because the account can't create the checkpoint tables.
+	// The compare then runs without checkpoint and writes nothing to the database.
+	checkpointOff bool
+
 	// create after all chunks is splited, or load from checkpoint
 	summaryInfo *tableSummaryInfo
 
@@ -302,7 +307,13 @@ func (t *TableDiff) CheckTableData(ctx context.Context) (equal bool, err error) 
 		log.Debug("don't have checkpoint info, or the last check success, or config changed, will split chunks")
 
 		fromCheckpoint = false
-		chunks, err = SplitChunks(ctx, table, t.Fields, t.Range, t.ChunkSize, t.Collation, useTiDB, t.CpDB)
+		// a nil checkpoint db tells SplitChunks not to save the chunks, they can't be
+		// resumed when the checkpoint tables are unusable.
+		cpDB := t.CpDB
+		if t.checkpointOff {
+			cpDB = nil
+		}
+		chunks, err = SplitChunks(ctx, table, t.Fields, t.Range, t.ChunkSize, t.Collation, useTiDB, cpDB)
 		if err != nil {
 			return false, errors.Trace(err)
 		}
@@ -372,9 +383,11 @@ func (t *TableDiff) LoadCheckpoint(ctx context.Context) ([]*ChunkRange, error) {
 		return nil, errors.Trace(err)
 	}
 
-	err = createCheckpointTable(ctx1, t.CpDB)
-	if err != nil {
-		return nil, errors.Trace(err)
+	// a disabled checkpoint means nothing is created or updated at all, so a read only
+	// account can compare data without any write privilege.
+	if !t.UseCheckpoint {
+		t.checkpointOff = true
+		return nil, nil
 	}
 
 	if t.UseCheckpoint {
@@ -507,6 +520,10 @@ func (t *TableDiff) logProgress() {
 
 func (t *TableDiff) checkChunkDataEqual(ctx context.Context, filterByRand bool, chunk *ChunkRange) (equal bool, err error) {
 	update := func() {
+		if t.checkpointOff {
+			return
+		}
+
 		ctx1, cancel1 := context.WithTimeout(ctx, dbutil.DefaultTimeout)
 		defer cancel1()
 
@@ -780,6 +797,10 @@ func (t *TableDiff) UpdateSummaryInfo(ctx context.Context) chan bool {
 
 	go func() {
 		update := func() {
+			if t.checkpointOff {
+				return
+			}
+
 			ctx1, cancel1 := context.WithTimeout(ctx, dbutil.DefaultTimeout)
 			defer cancel1()
 

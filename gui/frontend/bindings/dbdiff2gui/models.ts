@@ -294,6 +294,59 @@ export class IDSummary {
 }
 
 /**
+ * LastRun is the result of the last compare, it is saved next to the config file so the
+ * window shows the previous result after the program is opened again.
+ */
+export class LastRun {
+    "exitCode": number;
+    "cost": string;
+    "finishedAt": string;
+    "tables": TableStat[];
+    "logs": LogLine[];
+    "logFile": string;
+
+    /** Creates a new LastRun instance. */
+    constructor($$source: Partial<LastRun> = {}) {
+        if (!("exitCode" in $$source)) {
+            this["exitCode"] = 0;
+        }
+        if (!("cost" in $$source)) {
+            this["cost"] = "";
+        }
+        if (!("finishedAt" in $$source)) {
+            this["finishedAt"] = "";
+        }
+        if (!("tables" in $$source)) {
+            this["tables"] = [];
+        }
+        if (!("logs" in $$source)) {
+            this["logs"] = [];
+        }
+        if (!("logFile" in $$source)) {
+            this["logFile"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new LastRun instance from a string or object.
+     */
+    static createFrom($$source: any = {}): LastRun {
+        const $$createField3_0 = $$createType4;
+        const $$createField4_0 = $$createType6;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("tables" in $$parsedSource) {
+            $$parsedSource["tables"] = $$createField3_0($$parsedSource["tables"]);
+        }
+        if ("logs" in $$parsedSource) {
+            $$parsedSource["logs"] = $$createField4_0($$parsedSource["logs"]);
+        }
+        return new LastRun($$parsedSource as Partial<LastRun>);
+    }
+}
+
+/**
  * LogLine is one line of the output.
  */
 export class LogLine {
@@ -357,7 +410,7 @@ export class RunResult {
      */
     static createFrom($$source: any = {}): RunResult {
         const $$createField2_0 = $$createType4;
-        const $$createField3_0 = $$createType5;
+        const $$createField3_0 = $$createType7;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("tables" in $$parsedSource) {
             $$parsedSource["tables"] = $$createField2_0($$parsedSource["tables"]);
@@ -392,7 +445,7 @@ export class SQLFiles {
      * Creates a new SQLFiles instance from a string or object.
      */
     static createFrom($$source: any = {}): SQLFiles {
-        const $$createField1_0 = $$createType7;
+        const $$createField1_0 = $$createType9;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("tables" in $$parsedSource) {
             $$parsedSource["tables"] = $$createField1_0($$parsedSource["tables"]);
@@ -496,9 +549,9 @@ export class TableSQL {
      * Creates a new TableSQL instance from a string or object.
      */
     static createFrom($$source: any = {}): TableSQL {
-        const $$createField1_0 = $$createType8;
-        const $$createField2_0 = $$createType8;
-        const $$createField3_0 = $$createType8;
+        const $$createField1_0 = $$createType10;
+        const $$createField2_0 = $$createType10;
+        const $$createField3_0 = $$createType10;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("insert" in $$parsedSource) {
             $$parsedSource["insert"] = $$createField1_0($$parsedSource["insert"]);
@@ -559,7 +612,9 @@ const $$createType1 = $Create.Array($Create.Any);
 const $$createType2 = Scripts.createFrom;
 const $$createType3 = TableStat.createFrom;
 const $$createType4 = $Create.Array($$createType3);
-const $$createType5 = SQLFiles.createFrom;
-const $$createType6 = TableSQL.createFrom;
-const $$createType7 = $Create.Array($$createType6);
-const $$createType8 = SQLPreview.createFrom;
+const $$createType5 = LogLine.createFrom;
+const $$createType6 = $Create.Array($$createType5);
+const $$createType7 = SQLFiles.createFrom;
+const $$createType8 = TableSQL.createFrom;
+const $$createType9 = $Create.Array($$createType8);
+const $$createType10 = SQLPreview.createFrom;

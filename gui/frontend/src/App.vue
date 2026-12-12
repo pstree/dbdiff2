@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { Events } from '@wailsio/runtime'
 import { ConfigService } from '../bindings/dbdiff2gui'
-import type { AppInfo, DiffConfig, LogLine, RunResult, SQLFiles, TableStat } from '../bindings/dbdiff2gui'
+import type { AppInfo, DiffConfig, LastRun, LogLine, RunResult, SQLFiles, TableStat } from '../bindings/dbdiff2gui'
 import DbCard from './components/DbCard.vue'
 import LogPanel from './components/LogPanel.vue'
 import SqlPanel from './components/SqlPanel.vue'
@@ -101,10 +101,33 @@ const totals = computed(() => {
 })
 
 const lastRun = ref<{ exitCode: number; cost: string } | null>(null)
+// lastFinished is the finish time of the restored or just finished compare.
+const lastFinished = ref('')
 
 // normalizeTable strips the backticks of `db`.`table`, the sql files are named by the plain name.
 function normalizeTable(name: string): string {
   return name.replace(/`/g, '')
+}
+
+// tableKey returns the comparable form of a table name, the config stores the plain
+// name while the cli prints the qualified one in the log.
+function tableKey(name: string): string {
+  return normalizeTable(name).trim().toLowerCase()
+}
+
+// qualifiedTableName prefixes the plain table name with the target database, so the
+// pending row matches the `db`.`table` which the cli logs when the table is compared.
+function qualifiedTableName(name: string): string {
+  const plain = name.trim()
+  if (plain === '') {
+    return ''
+  }
+  if (normalizeTable(plain).includes('.')) {
+    return plain
+  }
+
+  const db = config.target.database
+  return db ? `\`${db}\`.${plain}` : plain
 }
 
 // fillPendingTables shows the tables of the config before the first run, the
@@ -115,14 +138,14 @@ function fillPendingTables(names: string[]): void {
   }
 
   stats.value = names
-    .map((name) => name.trim())
+    .map((name) => qualifiedTableName(name))
     .filter((name) => name.length > 0)
     .map((name) => ({ table: name, insert: 0, update: 0, delete: 0, cost: '' }))
 }
 
 // markCompared records that the table has a real compare result now.
 function markCompared(name: string): void {
-  const key = normalizeTable(name)
+  const key = tableKey(name)
   if (!comparedTables.value.includes(key)) {
     comparedTables.value.push(key)
   }
@@ -130,7 +153,55 @@ function markCompared(name: string): void {
 
 // hasResult reports whether the row of the table shows numbers instead of a dash.
 function hasResult(name: string): boolean {
-  return comparedTables.value.includes(normalizeTable(name))
+  return comparedTables.value.includes(tableKey(name))
+}
+
+// nowText formats the current time like the backend does for the saved result.
+function nowText(): string {
+  const date = new Date()
+  const pad = (value: number) => String(value).padStart(2, '0')
+
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+// restoreLastRun shows the result of the last compare when the program is opened again,
+// the sql files are still on disk so the right panel is filled from them.
+async function restoreLastRun(): Promise<void> {
+  try {
+    const last: LastRun | null = await ConfigService.LastResult()
+    if (!last || !last.tables || last.tables.length === 0) {
+      return
+    }
+
+    stats.value = last.tables.map((item) => ({ ...item }))
+    comparedTables.value = last.tables.map((item) => tableKey(item.table))
+    logs.value = (last.logs || []).map((item) => ({ ...item }))
+    lastRun.value = { exitCode: last.exitCode, cost: last.cost }
+    lastFinished.value = last.finishedAt || ''
+    progress.value = ''
+
+    await refreshSQL()
+    pickDefaultTable(stats.value)
+  } catch (err) {
+    flash(errorText(err), 'error')
+  }
+}
+
+// mergeStats keeps the rows which are already shown (the pending tables of the config)
+// and fills them with the results of this run, so the list never becomes empty.
+function mergeStats(current: TableStat[], results: TableStat[]): TableStat[] {
+  const merged = current.map((row) => {
+    const hit = results.find((item) => tableKey(item.table) === tableKey(row.table))
+    return hit ? { ...hit } : row
+  })
+
+  for (const item of results) {
+    if (!merged.some((row) => tableKey(row.table) === tableKey(item.table))) {
+      merged.push({ ...item })
+    }
+  }
+
+  return merged
 }
 
 const selectedSQL = computed(() => {
@@ -303,15 +374,18 @@ function appendLog(line: LogLine): void {
     delete: Number(match[4]),
     cost: match[5]
   }
-  const index = stats.value.findIndex((item) => item.table === stat.table)
+  // the row of this table may already exist as a pending one, fill it in place so the
+  // list keeps its order and the numbers replace the dash immediately.
+  const index = stats.value.findIndex((item) => tableKey(item.table) === tableKey(stat.table))
   if (index >= 0) {
     stats.value.splice(index, 1, stat)
   } else {
     stats.value.push(stat)
   }
+  markCompared(stat.table)
 
   // the table has just been written, refresh the panel if it is the selected one
-  if (normalizeTable(stat.table) === normalizeTable(selectedTable.value)) {
+  if (tableKey(stat.table) === tableKey(selectedTable.value)) {
     scheduleSQLRefresh()
   }
 }
@@ -373,23 +447,30 @@ async function run(): Promise<void> {
     return
   }
 
+  const cfg = collectConfig()
+
   running.value = true
   logs.value = []
   progress.value = ''
+  // keep the table list of the config, the rows are filled with the numbers while the
+  // run goes on, instead of clearing the list and showing nothing during the compare.
   stats.value = []
   comparedTables.value = []
+  fillPendingTables(cfg.includeTable || [])
   sql.value = { outDir: '', tables: [] }
   selectedTable.value = ''
   lastRun.value = null
+  lastFinished.value = ''
 
   try {
-    const result: RunResult | null = await ConfigService.RunDiff(collectConfig())
+    const result: RunResult | null = await ConfigService.RunDiff(cfg)
     if (result) {
-      stats.value = result.tables || []
-      comparedTables.value = (result.tables || []).map((item) => normalizeTable(item.table))
+      stats.value = mergeStats(stats.value, result.tables || [])
+      comparedTables.value = (result.tables || []).map((item) => tableKey(item.table))
       sql.value = result.sql
       pickDefaultTable(stats.value)
       lastRun.value = { exitCode: result.exitCode, cost: result.cost }
+      lastFinished.value = nowText()
       flash(result.exitCode === 0 ? '对比完成：数据一致' : `对比完成：存在差异（exit ${result.exitCode}）`)
     }
   } catch (err) {
@@ -425,7 +506,7 @@ async function recompare(item: TableStat): Promise<void> {
       return
     }
 
-    const index = stats.value.findIndex((row) => row.table === stat.table)
+    const index = stats.value.findIndex((row) => tableKey(row.table) === tableKey(stat.table))
     if (index >= 0) {
       stats.value.splice(index, 1, stat)
     } else {
@@ -516,6 +597,8 @@ onMounted(async () => {
   } catch (err) {
     flash(errorText(err), 'error')
   }
+
+  await restoreLastRun()
 })
 </script>
 
@@ -708,7 +791,7 @@ onMounted(async () => {
           <span class="tile-label">删除行</span>
           <strong>{{ totals.delete }}</strong>
         </div>
-        <div class="tile cost">
+        <div class="tile cost" :title="lastFinished ? `完成于 ${lastFinished}` : ''">
           <span class="tile-label">本次耗时</span>
           <strong>{{ lastRun?.cost || '-' }}</strong>
         </div>
@@ -734,7 +817,7 @@ onMounted(async () => {
               v-for="item in stats"
               :key="item.table"
               class="table-row"
-              :class="{ active: item.table === selectedTable }"
+              :class="{ active: tableKey(item.table) === tableKey(selectedTable) }"
               :title="item.table"
               role="button"
               tabindex="0"

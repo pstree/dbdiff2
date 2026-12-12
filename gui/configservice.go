@@ -22,6 +22,9 @@ import (
 const (
 	// configFileName is the config file which is used by the diff inspector.
 	configFileName = "diff.json"
+	// lastRunFileName keeps the result of the last compare, the window shows it again
+	// after a restart instead of an empty list.
+	lastRunFileName = "lastrun.json"
 	// cliBinaryName is the name of the compiled diff inspector.
 	cliBinaryName = "sdi"
 	// eventLog is the event which is used to stream the output to the frontend.
@@ -35,6 +38,8 @@ const (
 	// sqlPreviewLines is the max sql lines of a table which are sent to the frontend,
 	// the sql files may be very large so they are previewed instead of being loaded.
 	sqlPreviewLines = 200
+	// maxLogLines is the log lines which are kept in memory and in the saved result.
+	maxLogLines = 800
 )
 
 var tableStatRegexp = regexp.MustCompile(`表：(.+?) 新增 (\d+) 行 修改 (\d+) 行 删除 (\d+) 行 耗时 (\d+h\d+m\d+s)`)
@@ -130,6 +135,17 @@ type RunResult struct {
 	LogFile  string      `json:"logFile"`
 }
 
+// LastRun is the result of the last compare, it is saved next to the config file so the
+// window shows the previous result after the program is opened again.
+type LastRun struct {
+	ExitCode   int         `json:"exitCode"`
+	Cost       string      `json:"cost"`
+	FinishedAt string      `json:"finishedAt"`
+	Tables     []TableStat `json:"tables"`
+	Logs       []LogLine   `json:"logs"`
+	LogFile    string      `json:"logFile"`
+}
+
 // ConfigService provides the config edit and the compare task for the frontend.
 type ConfigService struct {
 	app *application.App
@@ -211,17 +227,33 @@ func pickConfigDir(exeDir, sourceRoot string) string {
 
 // resolveCLIPath returns the path of the diff inspector.
 func resolveCLIPath() string {
-	return pickCLIPath(findWorkDir())
+	return pickCLIPath(findExecDir(), findWorkDir(), findProjectRoot())
 }
 
-// pickCLIPath returns the binary of the current working directory, the cli is
-// never searched next to the executable or in the source tree.
-func pickCLIPath(workDir string) string {
-	if workDir == "" {
+// pickCLIPath returns the cli which belongs to this executable. It lives next to the
+// executable, so the same binary is used no matter which directory the app is started
+// from; the working directory and the source tree are only fallbacks for `wails3 dev`.
+func pickCLIPath(dirs ...string) string {
+	var fallback string
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+
+		path := filepath.Join(dir, cliBinaryName)
+		if fallback == "" {
+			fallback = path
+		}
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+	}
+
+	if fallback == "" {
 		return cliBinaryName
 	}
 
-	return filepath.Join(workDir, cliBinaryName)
+	return fallback
 }
 
 // SetApp saves the application, it is used to emit events.
@@ -333,11 +365,13 @@ func (s *ConfigService) RunDiff(cfg DiffConfig) (*RunResult, error) {
 	startTime := time.Now()
 	logPath := s.absPath(cfg.LogFile)
 	lines := make([]string, 0, 64)
+	logLines := make([]LogLine, 0, 64)
 	var linesMu sync.Mutex
 
 	appendLine := func(source, line string) {
 		linesMu.Lock()
 		lines = append(lines, line)
+		logLines = append(logLines, LogLine{Source: source, Line: line})
 		linesMu.Unlock()
 
 		s.emitLog(source, line)
@@ -345,6 +379,9 @@ func (s *ConfigService) RunDiff(cfg DiffConfig) (*RunResult, error) {
 
 	pr, pw := io.Pipe()
 	cmd := exec.CommandContext(ctx, s.binPath, "-config", s.cfgPath)
+	// the compare dies with the gui, a leftover process would keep scanning tables and
+	// block the next run.
+	cmd.SysProcAttr = sysProcAttr()
 	cmd.Dir = s.root
 	cmd.Stdout = pw
 	cmd.Stderr = pw
@@ -384,9 +421,100 @@ func (s *ConfigService) RunDiff(cfg DiffConfig) (*RunResult, error) {
 		SQL:      s.readSQLFiles(cfg.OutDir),
 		LogFile:  logPath,
 	}
+	logs := append([]LogLine(nil), logLines...)
 	linesMu.Unlock()
 
+	s.saveLastRun(result, logs)
+
 	return result, nil
+}
+
+// LastResult returns the result of the last compare, nil is returned when nothing has
+// been compared yet.
+func (s *ConfigService) LastResult() (*LastRun, error) {
+	content, err := os.ReadFile(s.lastRunPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("读取上次对比结果失败: %v", err)
+	}
+
+	last := &LastRun{}
+	if err := json.Unmarshal(content, last); err != nil {
+		return nil, fmt.Errorf("解析上次对比结果失败: %v", err)
+	}
+
+	return last, nil
+}
+
+// ClearLastResult removes the saved result, the window starts with an empty list again.
+func (s *ConfigService) ClearLastResult() error {
+	if err := os.Remove(s.lastRunPath()); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("清除上次对比结果失败: %v", err)
+	}
+
+	return nil
+}
+
+// saveLastRun stores the result next to the config file, a failed write never breaks the
+// compare task which has already finished.
+func (s *ConfigService) saveLastRun(result *RunResult, logs []LogLine) {
+	if len(logs) > maxLogLines {
+		logs = logs[len(logs)-maxLogLines:]
+	}
+
+	last := LastRun{
+		ExitCode:   result.ExitCode,
+		Cost:       result.Cost,
+		FinishedAt: time.Now().Format("2006-01-02 15:04:05"),
+		Tables:     result.Tables,
+		Logs:       logs,
+		LogFile:    result.LogFile,
+	}
+
+	content, err := json.MarshalIndent(last, "", "  ")
+	if err != nil {
+		return
+	}
+
+	_ = os.WriteFile(s.lastRunPath(), append(content, '\n'), 0644)
+}
+
+// updateLastRun replaces the saved stat of one table, it is used after a single table is
+// compared again so the restored window shows the new numbers.
+func (s *ConfigService) updateLastRun(stat *TableStat) {
+	last, err := s.LastResult()
+	if err != nil || last == nil {
+		return
+	}
+
+	key := normalizeTableKey(stat.Table)
+	replaced := false
+	for i := range last.Tables {
+		if normalizeTableKey(last.Tables[i].Table) == key {
+			last.Tables[i] = *stat
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		last.Tables = append(last.Tables, *stat)
+	}
+	last.FinishedAt = time.Now().Format("2006-01-02 15:04:05")
+
+	content, err := json.MarshalIndent(last, "", "  ")
+	if err != nil {
+		return
+	}
+
+	_ = os.WriteFile(s.lastRunPath(), append(content, '\n'), 0644)
+}
+
+// lastRunPath is the file which keeps the result of the last compare.
+func (s *ConfigService) lastRunPath() string {
+	return filepath.Join(s.root, lastRunFileName)
 }
 
 // RecompareTable runs the diff inspector for one table again and returns the new
@@ -452,6 +580,7 @@ func (s *ConfigService) RecompareTable(cfg DiffConfig, table string) (*TableStat
 
 	pr, pw := io.Pipe()
 	cmd := exec.CommandContext(ctx, s.binPath, "-config", cfgPath)
+	cmd.SysProcAttr = sysProcAttr()
 	cmd.Dir = s.root
 	cmd.Stdout = pw
 	cmd.Stderr = pw
@@ -484,6 +613,8 @@ func (s *ConfigService) RecompareTable(cfg DiffConfig, table string) (*TableStat
 	if err := s.replaceTableSQL(runCfg.OutDir, cfg.OutDir, stat.Table); err != nil {
 		return nil, err
 	}
+	// keep the saved result in sync, the window shows it again after a restart.
+	s.updateLastRun(&stat)
 
 	return &stat, nil
 }
@@ -909,6 +1040,12 @@ func plainTableName(name string) string {
 	return strings.TrimSpace(plain)
 }
 
+// normalizeTableKey returns the comparable form of a table name, the saved result may
+// hold `db`.`table` while the log prints the same name in another case.
+func normalizeTableKey(name string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(name), "`", ""))
+}
+
 // sqlFileBase returns the file name base of the sql files of one table, it is the
 // qualified table name without the backticks.
 func sqlFileBase(name string) string {
@@ -1000,7 +1137,9 @@ func defaultConfig() *DiffConfig {
 		ChunkSize:        defaultChunkSize,
 		CheckThreadCount: defaultCheckThreadCount,
 		UseChecksum:      true,
-		UseCheckpoint:    true,
+		// the default account is read only, the checkpoint needs existing tables and
+		// write privilege on them, so it is off unless the user turns it on.
+		UseCheckpoint: false,
 	}
 }
 

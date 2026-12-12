@@ -247,6 +247,15 @@ func (df *Diff) init(cfg *Config) (err error) {
 		return errors.Trace(err)
 	}
 
+	// the checkpoint is only used when it already exists and the account may write it,
+	// the check reads information_schema only, so nothing is created or updated here.
+	if df.useCheckpoint {
+		if err = diff.CheckpointUsable(df.ctx, df.cpDB); err != nil {
+			log.Warn("checkpoint is unavailable, compare without checkpoint", zap.Error(err))
+			df.useCheckpoint = false
+		}
+	}
+
 	if err = df.AdjustTableConfig(cfg); err != nil {
 		return errors.Trace(err)
 	}

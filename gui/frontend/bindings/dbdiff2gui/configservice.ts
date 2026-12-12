@@ -28,6 +28,13 @@ export function BuildCLI(): $CancellablePromise<$models.AppInfo | null> {
 }
 
 /**
+ * ClearLastResult removes the saved result, the window starts with an empty list again.
+ */
+export function ClearLastResult(): $CancellablePromise<void> {
+    return $Call.ByID(3587682869);
+}
+
+/**
  * ExtractAllIDs extracts the ids of every table in the sql directory, the
  * generated `<table>_<type>_ids.sql` files are written next to the sql files.
  */
@@ -68,11 +75,21 @@ export function IsRunning(): $CancellablePromise<boolean> {
 }
 
 /**
+ * LastResult returns the result of the last compare, nil is returned when nothing has
+ * been compared yet.
+ */
+export function LastResult(): $CancellablePromise<$models.LastRun | null> {
+    return $Call.ByID(1772452506).then(($result: any) => {
+        return $$createType7($result);
+    });
+}
+
+/**
  * LoadConfig loads the config file, the default config is returned if it doesn't exist.
  */
 export function LoadConfig(): $CancellablePromise<$models.DiffConfig | null> {
     return $Call.ByID(4103518225).then(($result: any) => {
-        return $$createType7($result);
+        return $$createType9($result);
     });
 }
 
@@ -81,7 +98,7 @@ export function LoadConfig(): $CancellablePromise<$models.DiffConfig | null> {
  */
 export function LoadSQL(outDir: string): $CancellablePromise<$models.SQLFiles> {
     return $Call.ByID(3615291261, outDir).then(($result: any) => {
-        return $$createType8($result);
+        return $$createType10($result);
     });
 }
 
@@ -100,7 +117,7 @@ export function OpenOutDir(outDir: string): $CancellablePromise<void> {
  */
 export function RecompareTable(cfg: $models.DiffConfig, table: string): $CancellablePromise<$models.TableStat | null> {
     return $Call.ByID(1518887251, cfg, table).then(($result: any) => {
-        return $$createType10($result);
+        return $$createType12($result);
     });
 }
 
@@ -109,7 +126,7 @@ export function RecompareTable(cfg: $models.DiffConfig, table: string): $Cancell
  */
 export function RunDiff(cfg: $models.DiffConfig): $CancellablePromise<$models.RunResult | null> {
     return $Call.ByID(2888245939, cfg).then(($result: any) => {
-        return $$createType12($result);
+        return $$createType14($result);
     });
 }
 
@@ -156,10 +173,12 @@ const $$createType2 = $models.IDSummary.createFrom;
 const $$createType3 = $Create.Nullable($$createType2);
 const $$createType4 = $models.IDFile.createFrom;
 const $$createType5 = $Create.Nullable($$createType4);
-const $$createType6 = $models.DiffConfig.createFrom;
+const $$createType6 = $models.LastRun.createFrom;
 const $$createType7 = $Create.Nullable($$createType6);
-const $$createType8 = $models.SQLFiles.createFrom;
-const $$createType9 = $models.TableStat.createFrom;
-const $$createType10 = $Create.Nullable($$createType9);
-const $$createType11 = $models.RunResult.createFrom;
+const $$createType8 = $models.DiffConfig.createFrom;
+const $$createType9 = $Create.Nullable($$createType8);
+const $$createType10 = $models.SQLFiles.createFrom;
+const $$createType11 = $models.TableStat.createFrom;
 const $$createType12 = $Create.Nullable($$createType11);
+const $$createType13 = $models.RunResult.createFrom;
+const $$createType14 = $Create.Nullable($$createType13);

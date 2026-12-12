@@ -45,21 +45,31 @@ func TestPickConfigDir(t *testing.T) {
 }
 
 func TestPickCLIPath(t *testing.T) {
+	exeDir := t.TempDir()
 	workDir := t.TempDir()
 
-	// 只用当前目录的 sdi，文件存不存在都返回这个路径
+	// 可执行文件同目录的 sdi 优先，只有它不存在时才用工作目录的
+	exePath := filepath.Join(exeDir, cliBinaryName)
 	workPath := filepath.Join(workDir, cliBinaryName)
-	if got := pickCLIPath(workDir); got != workPath {
-		t.Fatalf("expect the cli of the working directory, got %q", got)
+	if got := pickCLIPath(exeDir, workDir); got != exePath {
+		t.Fatalf("expect the cli next to the executable, got %q", got)
 	}
+
 	if err := os.WriteFile(workPath, nil, 0755); err != nil {
 		t.Fatalf("write the cli of the work dir failed: %v", err)
 	}
-	if got := pickCLIPath(workDir); got != workPath {
+	if got := pickCLIPath(exeDir, workDir); got != workPath {
 		t.Fatalf("expect the cli of the working directory, got %q", got)
 	}
 
-	// 取不到工作目录时退回裸文件名
+	if err := os.WriteFile(exePath, nil, 0755); err != nil {
+		t.Fatalf("write the cli next to the executable failed: %v", err)
+	}
+	if got := pickCLIPath(exeDir, workDir); got != exePath {
+		t.Fatalf("expect the cli next to the executable, got %q", got)
+	}
+
+	// 都取不到目录时退回裸文件名
 	if got := pickCLIPath(""); got != cliBinaryName {
 		t.Fatalf("expect the bare cli name, got %q", got)
 	}
@@ -301,4 +311,49 @@ func loadTestConfig(t *testing.T, content string) *DiffConfig {
 	applyConfigDefaults(cfg, []byte(content))
 
 	return cfg
+}
+
+func TestLastResult(t *testing.T) {
+	service := &ConfigService{root: t.TempDir()}
+
+	// 没有跑过对比时返回 nil，界面保持空列表
+	last, err := service.LastResult()
+	if err != nil {
+		t.Fatalf("read the empty last result failed: %v", err)
+	}
+	if last != nil {
+		t.Fatalf("expect no saved result, got %+v", last)
+	}
+
+	tables := []TableStat{{Table: "`ztlj_hub`.`o_rate`", Update: 2, Cost: "0h0m1s"}}
+	service.saveLastRun(&RunResult{ExitCode: 1, Cost: "0h1m2s", Tables: tables},
+		[]LogLine{{Source: "process", Line: "line-1"}})
+
+	last, err = service.LastResult()
+	if err != nil || last == nil {
+		t.Fatalf("read the saved result failed: %v %+v", err, last)
+	}
+	if last.ExitCode != 1 || last.Cost != "0h1m2s" || len(last.Tables) != 1 || last.Tables[0].Update != 2 {
+		t.Fatalf("the saved result is wrong: %+v", last)
+	}
+	if last.FinishedAt == "" || len(last.Logs) != 1 || last.Logs[0].Line != "line-1" {
+		t.Fatalf("the saved logs are wrong: %+v", last)
+	}
+
+	// 单表重新对比后替换原来的行，不会新增一行
+	service.updateLastRun(&TableStat{Table: "`ztlj_hub`.`o_rate`", Update: 7, Cost: "0h0m2s"})
+	last, err = service.LastResult()
+	if err != nil || last == nil {
+		t.Fatalf("read the updated result failed: %v %+v", err, last)
+	}
+	if len(last.Tables) != 1 || last.Tables[0].Update != 7 {
+		t.Fatalf("the row should be replaced, got %+v", last.Tables)
+	}
+
+	if err := service.ClearLastResult(); err != nil {
+		t.Fatalf("clear the saved result failed: %v", err)
+	}
+	if last, _ := service.LastResult(); last != nil {
+		t.Fatalf("expect no result after clearing, got %+v", last)
+	}
 }

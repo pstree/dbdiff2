@@ -12,6 +12,7 @@ export {
     DiffConfig,
     IDFile,
     IDSummary,
+    LastRun,
     LogLine,
     RunResult,
     SQLFiles,

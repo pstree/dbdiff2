@@ -469,6 +469,11 @@ func SplitChunks(ctx context.Context, table *TableInstance, splitFields, limits 
 		chunk.Args = args
 		chunk.State = notCheckedState
 
+		// a nil checkpoint db means the chunks can't be resumed, so there is no need to save them.
+		if cpDB == nil {
+			continue
+		}
+
 		err = saveChunk(ctx1, cpDB, i, table.InstanceID, table.Schema, table.Table, "", chunk)
 		if err != nil {
 			log.Warn("save chunk failed", zap.Error(err), zap.Stringer("chunk", chunk))
