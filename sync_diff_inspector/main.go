@@ -23,6 +23,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
+	"github.com/pingcap/tidb-tools/pkg/diff"
 	"github.com/pingcap/tidb-tools/pkg/utils"
 	"go.uber.org/zap"
 )
@@ -65,6 +66,9 @@ func main() {
 }
 
 // initLogger initializes the logger by the log file and log level in the config.
+//
+// The progress lines are written to a file of their own, so the table results of the
+// main log file can be found without searching through all the progress lines.
 func initLogger(logFile, logLevel string) error {
 	if logFile == "" {
 		l := zap.NewAtomicLevel()
@@ -87,6 +91,30 @@ func initLogger(logFile, logLevel string) error {
 		return errors.Trace(err)
 	}
 	log.ReplaceGlobals(lg, props)
+
+	if err = initProgressLogger(logFile, logLevel); err != nil {
+		return errors.Trace(err)
+	}
+
+	return nil
+}
+
+// initProgressLogger initializes the logger of the progress lines, they are written next
+// to the main log file as `<name>.progress<ext>`.
+func initProgressLogger(logFile, logLevel string) error {
+	progressFile := diff.ProgressLogFileName(logFile)
+	if err := os.MkdirAll(filepath.Dir(progressFile), 0755); err != nil {
+		return errors.Trace(err)
+	}
+
+	progressLg, _, err := log.InitLogger(&log.Config{
+		Level: logLevel,
+		File:  log.FileLogConfig{Filename: progressFile},
+	})
+	if err != nil {
+		return errors.Trace(err)
+	}
+	diff.SetProgressLogger(progressLg)
 
 	return nil
 }

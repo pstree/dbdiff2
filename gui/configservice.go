@@ -23,12 +23,20 @@ const (
 	// configFileName is the config file which is used by the diff inspector.
 	configFileName = "diff.json"
 	// lastRunFileName keeps the result of the last compare, the window shows it again
-	// after a restart instead of an empty list.
+	// after a restart instead of an empty list. It lives in the log directory.
 	lastRunFileName = "lastrun.json"
+	// runStateFileName keeps how the last compare ended, the window uses it to decide
+	// whether the next run continues the interrupted one or starts a new one.
+	runStateFileName = "runstate.json"
+	// logDirName is the directory which keeps the logs and the saved result.
+	logDirName = "log"
 	// cliBinaryName is the name of the compiled diff inspector.
 	cliBinaryName = "sdi"
 	// eventLog is the event which is used to stream the output to the frontend.
 	eventLog = "diff:log"
+	// eventRunState tells every window whether a compare is running, a browser which is
+	// opened while the compare runs has to show 对比中 instead of 继续对比.
+	eventRunState = "diff:state"
 
 	// defaultChunkSize is the chunk size used by the gui, the cli default 1000 creates
 	// too many chunks when a table has tens of millions of rows.
@@ -43,6 +51,29 @@ const (
 )
 
 var tableStatRegexp = regexp.MustCompile(`表：(.+?) 新增 (\d+) 行 修改 (\d+) 行 删除 (\d+) 行 耗时 (\d+h\d+m\d+s)`)
+
+const (
+	// statStatusMark starts the status which the diff inspector appends to the numbers of
+	// a table, the tables which are not compared or are skipped are marked as failed.
+	statStatusMark = "状态 "
+	// statReasonMark starts the reason of a status which is not ok.
+	statReasonMark = " 原因 "
+)
+
+// The states of a compare task, they decide what the next click on the button does.
+const (
+	// runStateRunning is written when a compare starts. It stays on disk when the window
+	// or the diff inspector dies, which is how an abnormal interruption is detected.
+	runStateRunning = "running"
+	// runStateCompleted is a compare which ran to the end, its differences don't matter.
+	runStateCompleted = "completed"
+	// runStateStopped is a compare the user stopped. The next run starts from scratch
+	// because the user asked for a new compare.
+	runStateStopped = "stopped"
+	// runStateInterrupted is a compare which died without being stopped. The next run
+	// continues it and keeps the checkpoints and the sql which were already written.
+	runStateInterrupted = "interrupted"
+)
 
 // DBConfig is the config of one database.
 type DBConfig struct {
@@ -103,6 +134,13 @@ type TableStat struct {
 	Update int    `json:"update"`
 	Delete int    `json:"delete"`
 	Cost   string `json:"cost"`
+	// Status is the table level status written by the diff inspector: ok means the table
+	// was compared completely, fail means a part of it was not compared, skipped means
+	// the data compare was turned off by the config. The window shows every status
+	// which is not ok as failed.
+	Status string `json:"status"`
+	// Reason explains a status which is not ok.
+	Reason string `json:"reason"`
 }
 
 // SQLPreview is a part of the generated sql of one dml type.
@@ -133,6 +171,9 @@ type RunResult struct {
 	Tables   []TableStat `json:"tables"`
 	SQL      SQLFiles    `json:"sql"`
 	LogFile  string      `json:"logFile"`
+	// State is how this compare ended: completed, stopped or interrupted. The window
+	// shows 继续对比 instead of 开始对比 when the last run was interrupted.
+	State string `json:"state"`
 }
 
 // LastRun is the result of the last compare, it is saved next to the config file so the
@@ -144,6 +185,14 @@ type LastRun struct {
 	Tables     []TableStat `json:"tables"`
 	Logs       []LogLine   `json:"logs"`
 	LogFile    string      `json:"logFile"`
+	State      string      `json:"state"`
+}
+
+// RunState is how the last compare ended, it is kept in the log directory.
+type RunState struct {
+	Status     string `json:"status"`
+	StartedAt  string `json:"startedAt"`
+	FinishedAt string `json:"finishedAt"`
 }
 
 // ConfigService provides the config edit and the compare task for the frontend.
@@ -152,6 +201,9 @@ type ConfigService struct {
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
+	// stopped is set when the user stops the running compare, so the run is not reported
+	// as an interruption and the next click starts a new compare.
+	stopped bool
 	// root is the directory of the executable, the config file, the sql files and
 	// the log file are resolved based on it.
 	root string
@@ -200,6 +252,16 @@ func (s *ConfigService) emitLog(source, line string) {
 		s.app.Event.Emit(eventLog, payload)
 	}
 	s.hub.publish(eventLog, payload)
+}
+
+// emitRunState tells the window and the browsers whether a compare is running, so a
+// browser which is opened during a compare shows the same button as the window which
+// started it.
+func (s *ConfigService) emitRunState(state string) {
+	if s.app != nil {
+		s.app.Event.Emit(eventRunState, state)
+	}
+	s.hub.publish(eventRunState, state)
 }
 
 // resolveConfigDir returns the directory which owns diff.json, the sql files and
@@ -333,13 +395,26 @@ func (s *ConfigService) SaveConfig(cfg DiffConfig) (string, error) {
 }
 
 // RunDiff saves the config and runs the diff inspector, the output is streamed by the `diff:log` event.
+//
+// 上次是异常中断时这次是「继续对比」：保留上次的 SQL、日志和检查点，cli 从断点接着跑。
+// 其它情况（正常跑完、用户主动停止、没有记录）都是「开始对比」：清掉上次的产物与记录，
+// 并且不复用上次的检查点，保证是一次全新的对比。
 func (s *ConfigService) RunDiff(cfg DiffConfig) (*RunResult, error) {
 	s.mu.Lock()
 	if s.cancel != nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("对比任务正在运行，请等待结束或先停止")
 	}
+	resume := s.lastRunState() == runStateInterrupted
+	s.stopped = false
+	// 先把窗口上的配置写进 diff.json，再按文件重新读一次，本次对比以文件内容为准，
+	// 这次运行不会带着上一次留在内存里的配置跑。
 	if err := s.saveConfigFile(cfg); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	runCfg, err := s.loadConfigFile()
+	if err != nil {
 		s.mu.Unlock()
 		return nil, err
 	}
@@ -363,7 +438,19 @@ func (s *ConfigService) RunDiff(cfg DiffConfig) (*RunResult, error) {
 	}()
 
 	startTime := time.Now()
-	logPath := s.absPath(cfg.LogFile)
+	startedAt := startTime.Format("2006-01-02 15:04:05")
+
+	logPath := s.absPath(runCfg.LogFile)
+	if !resume {
+		// 全新对比：上次的 SQL、日志和上次的结果记录都不会留到这次，也不复用上次的检查点
+		if err := s.clearRunOutputs(runCfg.OutDir, logPath); err != nil {
+			s.setRunState(runStateCompleted, startedAt)
+			return nil, err
+		}
+	}
+	// 清理会删掉上一次的运行状态，所以 running 必须写在清理之后
+	s.setRunState(runStateRunning, startedAt)
+
 	lines := make([]string, 0, 64)
 	logLines := make([]LogLine, 0, 64)
 	var linesMu sync.Mutex
@@ -378,7 +465,13 @@ func (s *ConfigService) RunDiff(cfg DiffConfig) (*RunResult, error) {
 	}
 
 	pr, pw := io.Pipe()
-	cmd := exec.CommandContext(ctx, s.binPath, "-config", s.cfgPath)
+	args := []string{"-config", s.cfgPath}
+	if !resume {
+		// a new compare never continues the chunks which were saved by the last run
+		args = append(args, "-use-checkpoint=false")
+	}
+
+	cmd := exec.CommandContext(ctx, s.binPath, args...)
 	// the compare dies with the gui, a leftover process would keep scanning tables and
 	// block the next run.
 	cmd.SysProcAttr = sysProcAttr()
@@ -388,12 +481,16 @@ func (s *ConfigService) RunDiff(cfg DiffConfig) (*RunResult, error) {
 
 	if err := cmd.Start(); err != nil {
 		_ = pw.Close()
+		// 启动就失败不算中断，下一次仍然是全新的对比
+		s.setRunState(runStateCompleted, startedAt)
 		return nil, fmt.Errorf("启动对比程序失败: %v", err)
 	}
 
 	go s.scanLines(pr, "process", appendLine)
 	if logPath != "" {
 		go s.tailLogFile(ctx, logPath, appendLine)
+		// 进度行在单独的文件里，两个文件一起 tail，界面上的进度才不会断
+		go s.tailLogFile(ctx, progressLogPath(logPath), appendLine)
 	}
 
 	waitErr := cmd.Wait()
@@ -412,14 +509,25 @@ func (s *ConfigService) RunDiff(cfg DiffConfig) (*RunResult, error) {
 		}
 	}
 
+	// 0 一致 / 1 有差异 / 2 配置或初始化错误都是正常结束；被信号杀死等才是异常中断
+	state := runStateCompleted
+	switch {
+	case s.takeStopped():
+		state = runStateStopped
+	case exitCode != 0 && exitCode != 1 && exitCode != 2:
+		state = runStateInterrupted
+	}
+	s.setRunState(state, startedAt)
+
 	linesMu.Lock()
 	s.lastLogs = lines
 	result := &RunResult{
 		ExitCode: exitCode,
 		Cost:     formatCost(time.Since(startTime)),
 		Tables:   parseTableStats(lines),
-		SQL:      s.readSQLFiles(cfg.OutDir),
+		SQL:      s.readSQLFiles(runCfg.OutDir),
 		LogFile:  logPath,
+		State:    state,
 	}
 	logs := append([]LogLine(nil), logLines...)
 	linesMu.Unlock()
@@ -434,11 +542,25 @@ func (s *ConfigService) RunDiff(cfg DiffConfig) (*RunResult, error) {
 func (s *ConfigService) LastResult() (*LastRun, error) {
 	content, err := os.ReadFile(s.lastRunPath())
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("读取上次对比结果失败: %v", err)
 		}
 
-		return nil, fmt.Errorf("读取上次对比结果失败: %v", err)
+		// the result of an older version sits in the project root, keep reading it so an
+		// upgrade doesn't lose the last compare.
+		content, err = os.ReadFile(s.legacyLastRunPath())
+		if err != nil {
+			if os.IsNotExist(err) {
+				// 没有结果文件：可能正在对比，也可能上一次被中断了，窗口据此决定按钮
+				if state := s.currentRunState(); state != "" && state != runStateCompleted {
+					return &LastRun{State: state}, nil
+				}
+
+				return nil, nil
+			}
+
+			return nil, fmt.Errorf("读取上次对比结果失败: %v", err)
+		}
 	}
 
 	last := &LastRun{}
@@ -446,13 +568,22 @@ func (s *ConfigService) LastResult() (*LastRun, error) {
 		return nil, fmt.Errorf("解析上次对比结果失败: %v", err)
 	}
 
+	// 上一次是怎么结束的以 runstate.json 为准，窗口据此显示「继续对比」还是「开始对比」
+	last.State = s.currentRunState()
+	if last.State == "" {
+		// 没有记录（老版本或首次运行）按正常结束处理，也就是下一次是全新的对比
+		last.State = runStateCompleted
+	}
+
 	return last, nil
 }
 
 // ClearLastResult removes the saved result, the window starts with an empty list again.
 func (s *ConfigService) ClearLastResult() error {
-	if err := os.Remove(s.lastRunPath()); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("清除上次对比结果失败: %v", err)
+	for _, path := range []string{s.lastRunPath(), s.legacyLastRunPath(), s.runStatePath()} {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("清除上次对比结果失败: %v", err)
+		}
 	}
 
 	return nil
@@ -472,6 +603,7 @@ func (s *ConfigService) saveLastRun(result *RunResult, logs []LogLine) {
 		Tables:     result.Tables,
 		Logs:       logs,
 		LogFile:    result.LogFile,
+		State:      result.State,
 	}
 
 	content, err := json.MarshalIndent(last, "", "  ")
@@ -479,7 +611,7 @@ func (s *ConfigService) saveLastRun(result *RunResult, logs []LogLine) {
 		return
 	}
 
-	_ = os.WriteFile(s.lastRunPath(), append(content, '\n'), 0644)
+	_ = s.writeLastRun(content)
 }
 
 // updateLastRun replaces the saved stat of one table, it is used after a single table is
@@ -509,12 +641,145 @@ func (s *ConfigService) updateLastRun(stat *TableStat) {
 		return
 	}
 
-	_ = os.WriteFile(s.lastRunPath(), append(content, '\n'), 0644)
+	_ = s.writeLastRun(content)
 }
 
-// lastRunPath is the file which keeps the result of the last compare.
+// writeLastRun writes the saved result, the log directory is created first because the
+// result lives there and the directory may not exist in a fresh project.
+func (s *ConfigService) writeLastRun(content []byte) error {
+	path := s.lastRunPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+
+	return os.WriteFile(path, append(content, '\n'), 0644)
+}
+
+// runStatePath is the file which keeps how the last compare ended.
+func (s *ConfigService) runStatePath() string {
+	return filepath.Join(s.root, logDirName, runStateFileName)
+}
+
+// writeRunState stores how the compare ended. A failed write only loses the hint of the
+// next button, so it never breaks the compare.
+func (s *ConfigService) writeRunState(state, startedAt string) {
+	runState := RunState{Status: state, StartedAt: startedAt}
+	if state != runStateRunning {
+		runState.FinishedAt = time.Now().Format("2006-01-02 15:04:05")
+	}
+
+	content, err := json.MarshalIndent(runState, "", "  ")
+	if err != nil {
+		return
+	}
+	path := s.runStatePath()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return
+	}
+
+	_ = os.WriteFile(path, append(content, '\n'), 0644)
+}
+
+// setRunState stores the state of the compare and tells every window about it, the
+// buttons of a browser which was opened during the compare follow the same state.
+func (s *ConfigService) setRunState(state, startedAt string) {
+	s.writeRunState(state, startedAt)
+	s.emitRunState(state)
+}
+
+// currentRunState returns the state which the windows should show. A compare which is
+// running in this process is reported as running instead of an interruption, the
+// `running` left on disk only means an interruption when nothing runs any more.
+func (s *ConfigService) currentRunState() string {
+	state := s.lastRunState()
+	if s.IsRunning() {
+		return runStateRunning
+	}
+
+	return state
+}
+
+// lastRunState returns how the last compare ended. A run which is still marked as running
+// while nothing is running means the window or the diff inspector died before it could
+// write the result, that run is an interruption the user may continue.
+func (s *ConfigService) lastRunState() string {
+	content, err := os.ReadFile(s.runStatePath())
+	if err != nil && !os.IsNotExist(err) {
+		return ""
+	}
+	if len(content) == 0 {
+		return ""
+	}
+
+	runState := RunState{}
+	if err := json.Unmarshal(content, &runState); err != nil {
+		return ""
+	}
+	if runState.Status == runStateRunning {
+		return runStateInterrupted
+	}
+
+	return runState.Status
+}
+
+// takeStopped reports whether the user stopped the run and clears the flag.
+func (s *ConfigService) takeStopped() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	stopped := s.stopped
+	s.stopped = false
+
+	return stopped
+}
+
+// lastRunPath is the file which keeps the result of the last compare, it lives in the
+// log directory together with the logs of the run.
 func (s *ConfigService) lastRunPath() string {
+	return filepath.Join(s.root, logDirName, lastRunFileName)
+}
+
+// legacyLastRunPath is the place of the saved result of the older versions, it is still
+// read so an upgrade doesn't lose the result of the last compare.
+func (s *ConfigService) legacyLastRunPath() string {
 	return filepath.Join(s.root, lastRunFileName)
+}
+
+// clearRunOutputs removes the sql files, the log files and the saved result of the last
+// run, so that neither the window nor the files on disk keep anything of it. A new
+// compare always starts from an empty state.
+func (s *ConfigService) clearRunOutputs(outDir, logFile string) error {
+	dir := s.sqlDir(outDir)
+	// 输出目录里的 sql 都是本工具的产物：三类 DML 文件，以及从它们导出的 `<table>_<type>_ids.sql`
+	names, err := filepath.Glob(filepath.Join(dir, "*.sql"))
+	if err != nil {
+		return fmt.Errorf("清理上次对比的 SQL 失败: %v", err)
+	}
+
+	for _, name := range names {
+		if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("清理上次对比的 SQL 失败: %v", err)
+		}
+	}
+
+	// the logger of the cli starts a new file, no line of the last run stays in it
+	for _, path := range []string{logFile, progressLogPath(logFile)} {
+		if path == "" {
+			continue
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("清理上次对比的日志失败: %v", err)
+		}
+	}
+
+	// 上次的结果记录（表列表、日志快照）与运行状态也不再保留，运行结束后重新写入
+	for _, path := range []string{s.lastRunPath(), s.legacyLastRunPath(), s.runStatePath()} {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("清理上次对比的记录失败: %v", err)
+		}
+	}
+
+	return nil
 }
 
 // RecompareTable runs the diff inspector for one table again and returns the new
@@ -592,6 +857,8 @@ func (s *ConfigService) RecompareTable(cfg DiffConfig, table string) (*TableStat
 
 	go s.scanLines(pr, "recompare", appendLine)
 	go s.tailLogFile(ctx, runCfg.LogFile, appendLine)
+	// 进度行在单独的文件里，两个文件一起 tail，界面上的进度才不会断
+	go s.tailLogFile(ctx, progressLogPath(runCfg.LogFile), appendLine)
 
 	waitErr := cmd.Wait()
 	_ = pw.Close()
@@ -642,17 +909,24 @@ func (s *ConfigService) replaceTableSQL(tmpOutDir, outDir, tableName string) err
 		if err := copyFile(src, dst); err != nil {
 			return err
 		}
+
+		// 从旧 SQL 导出的 ID 文件已经过期，删掉后由用户重新导出
+		if err := os.Remove(filepath.Join(dir, base+"_"+dmlType+"_ids.sql")); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("删除旧的 ID 文件失败: %v", err)
+		}
 	}
 
 	return nil
 }
 
-// Stop stops the running compare task.
+// Stop stops the running compare task. The run is recorded as stopped instead of
+// interrupted, so the next click starts a new compare instead of continuing this one.
 func (s *ConfigService) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.cancel != nil {
+		s.stopped = true
 		s.cancel()
 	}
 }
@@ -737,8 +1011,9 @@ func applyConfigDefaults(cfg *DiffConfig, content []byte) {
 	if err := json.Unmarshal(content, &keys); err != nil {
 		return
 	}
+	// the checksum is off by default, its BIT_XOR aggregate cancels duplicated rows.
 	if _, ok := keys["use-checksum"]; !ok {
-		cfg.UseChecksum = true
+		cfg.UseChecksum = false
 	}
 	if _, ok := keys["use-checkpoint"]; !ok {
 		cfg.UseCheckpoint = true
@@ -1009,6 +1284,18 @@ func readSQLPreview(path string) SQLPreview {
 	return preview
 }
 
+// progressLogPath returns the file which keeps the progress lines, the diff inspector
+// writes them apart from the table results: log/ndsdiff.log -> log/ndsdiff.progress.log
+func progressLogPath(logFile string) string {
+	if logFile == "" {
+		return ""
+	}
+
+	ext := filepath.Ext(logFile)
+
+	return strings.TrimSuffix(logFile, ext) + ".progress" + ext
+}
+
 // absPath returns the absolute path based on the project root.
 func (s *ConfigService) absPath(path string) string {
 	if path == "" {
@@ -1073,7 +1360,8 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
-// parseTableStats parses the table statistics from the log lines.
+// parseTableStats parses the table statistics from the log lines. The status and the
+// reason are appended after the cost, so an older log line without them still parses.
 func parseTableStats(lines []string) []TableStat {
 	stats := make([]TableStat, 0, 4)
 	for _, line := range lines {
@@ -1085,16 +1373,42 @@ func parseTableStats(lines []string) []TableStat {
 		insert, _ := strconv.Atoi(matches[2])
 		update, _ := strconv.Atoi(matches[3])
 		deleteNum, _ := strconv.Atoi(matches[4])
-		stats = append(stats, TableStat{
+		stat := TableStat{
 			Table:  matches[1],
 			Insert: insert,
 			Update: update,
 			Delete: deleteNum,
 			Cost:   matches[5],
-		})
+		}
+		stat.Status, stat.Reason = parseStatStatus(line, matches[0])
+		stats = append(stats, stat)
 	}
 
 	return stats
+}
+
+// parseStatStatus reads the ` 状态 ok 原因 ...` part which the diff inspector writes
+// after the numbers of a table.
+func parseStatStatus(line, matched string) (status, reason string) {
+	index := strings.Index(line, matched)
+	if index < 0 {
+		return "", ""
+	}
+
+	tail := line[index+len(matched):]
+	// the log line is a quoted string of the logger, the tail ends with `"]`
+	tail = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(tail), `"]`), `"`))
+	if !strings.HasPrefix(tail, statStatusMark) {
+		return "", ""
+	}
+
+	rest := strings.TrimSpace(strings.TrimPrefix(tail, statStatusMark))
+	pos := strings.Index(rest, statReasonMark)
+	if pos < 0 {
+		return rest, ""
+	}
+
+	return strings.TrimSpace(rest[:pos]), strings.ReplaceAll(strings.TrimSpace(rest[pos+len(statReasonMark):]), `\"`, `"`)
 }
 
 // formatCost formats the duration as xxhxxmxxs.
@@ -1136,7 +1450,7 @@ func defaultConfig() *DiffConfig {
 		Scripts:          Scripts{Insert: true, Update: true, Delete: true},
 		ChunkSize:        defaultChunkSize,
 		CheckThreadCount: defaultCheckThreadCount,
-		UseChecksum:      true,
+		UseChecksum:      false,
 		// the default account is read only, the checkpoint needs existing tables and
 		// write privilege on them, so it is off unless the user turns it on.
 		UseCheckpoint: false,

@@ -15,6 +15,7 @@ package diff
 
 import (
 	"fmt"
+	"math/big"
 	"strings"
 
 	"github.com/pingcap/parser/model"
@@ -49,6 +50,66 @@ func getColumnsFromIndex(index *model.IndexInfo, tableInfo *model.TableInfo) []*
 
 func needQuotes(ft types.FieldType) bool {
 	return !(dbutil.IsNumberType(ft.Tp) || dbutil.IsFloatType(ft.Tp))
+}
+
+// compareColumnData compares the value of one column in two rows and returns -1, 0 or 1.
+// The values are compared exactly: a bigint id beyond 2^53 keeps all its digits and a
+// decimal keeps its scale, so two different keys are never taken for the same row by a
+// rounding. NULL sorts before any value, which is how MySQL orders it.
+func compareColumnData(col *model.ColumnInfo, left, right *dbutil.ColumnData) int {
+	leftNull := left == nil || left.IsNull
+	rightNull := right == nil || right.IsNull
+
+	switch {
+	case leftNull && rightNull:
+		return 0
+	case leftNull:
+		return -1
+	case rightNull:
+		return 1
+	}
+
+	if needQuotes(col.FieldType) {
+		return strings.Compare(string(left.Data), string(right.Data))
+	}
+
+	return compareNumber(string(left.Data), string(right.Data))
+}
+
+// compareNumber compares two numbers written as text. A value which is not a number,
+// such as the empty text of a NULL column, is compared as a string instead of failing
+// the whole chunk.
+func compareNumber(left, right string) int {
+	if left == right {
+		return 0
+	}
+
+	if cmp, ok := compareInteger(left, right); ok {
+		return cmp
+	}
+
+	var leftRat, rightRat big.Rat
+	if _, ok := leftRat.SetString(left); ok {
+		if _, ok := rightRat.SetString(right); ok {
+			return leftRat.Cmp(&rightRat)
+		}
+	}
+
+	return strings.Compare(left, right)
+}
+
+// compareInteger compares two integers by value, an int64 is not enough for the unsigned
+// bigint ids which are used as primary keys.
+func compareInteger(left, right string) (int, bool) {
+	var leftInt, rightInt big.Int
+	if _, ok := leftInt.SetString(left, 10); !ok {
+		return 0, false
+	}
+	if _, ok := rightInt.SetString(right, 10); !ok {
+		return 0, false
+	}
+
+	return leftInt.Cmp(&rightInt), true
 }
 
 func rowContainsCols(row map[string]*dbutil.ColumnData, cols []*model.ColumnInfo) bool {

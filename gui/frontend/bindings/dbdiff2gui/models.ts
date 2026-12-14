@@ -304,6 +304,7 @@ export class LastRun {
     "tables": TableStat[];
     "logs": LogLine[];
     "logFile": string;
+    "state": string;
 
     /** Creates a new LastRun instance. */
     constructor($$source: Partial<LastRun> = {}) {
@@ -324,6 +325,9 @@ export class LastRun {
         }
         if (!("logFile" in $$source)) {
             this["logFile"] = "";
+        }
+        if (!("state" in $$source)) {
+            this["state"] = "";
         }
 
         Object.assign(this, $$source);
@@ -383,6 +387,11 @@ export class RunResult {
     "tables": TableStat[];
     "sql": SQLFiles;
     "logFile": string;
+    /**
+     * State is how this compare ended: completed, stopped or interrupted. The window
+     * shows 继续对比 instead of 开始对比 when the last run was interrupted.
+     */
+    "state": string;
 
     /** Creates a new RunResult instance. */
     constructor($$source: Partial<RunResult> = {}) {
@@ -400,6 +409,9 @@ export class RunResult {
         }
         if (!("logFile" in $$source)) {
             this["logFile"] = "";
+        }
+        if (!("state" in $$source)) {
+            this["state"] = "";
         }
 
         Object.assign(this, $$source);
@@ -575,6 +587,17 @@ export class TableStat {
     "update": number;
     "delete": number;
     "cost": string;
+    /**
+     * Status is the table level status written by the diff inspector: ok means the table
+     * was compared completely, fail means a part of it was not compared, skipped means
+     * the data compare was turned off by the config. The window shows every status
+     * which is not ok as failed.
+     */
+    "status": string;
+    /**
+     * Reason explains a status which is not ok.
+     */
+    "reason": string;
 
     /** Creates a new TableStat instance. */
     constructor($$source: Partial<TableStat> = {}) {
@@ -592,6 +615,12 @@ export class TableStat {
         }
         if (!("cost" in $$source)) {
             this["cost"] = "";
+        }
+        if (!("status" in $$source)) {
+            this["status"] = "";
+        }
+        if (!("reason" in $$source)) {
+            this["reason"] = "";
         }
 
         Object.assign(this, $$source);

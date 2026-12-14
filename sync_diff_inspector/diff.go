@@ -641,9 +641,14 @@ func (df *Diff) Equal() (err error) {
 
 				return df.sqlWriter.Write(tableName, dmlType, sql)
 			})
+			status, reason := tableResultStatus(td, structEqual, err, df.ignoreDataCheck)
 			// the write goroutine is stopped before `Equal` returns, so the counter is safe to read here.
-			log.Info(fmt.Sprintf("表：%s 新增 %d 行 修改 %d 行 删除 %d 行 耗时 %s",
-				tableName, insertNum, updateNum, deleteNum, formatDuration(time.Since(beginTime))))
+			line := fmt.Sprintf("表：%s 新增 %d 行 修改 %d 行 删除 %d 行 耗时 %s 状态 %s",
+				tableName, insertNum, updateNum, deleteNum, formatDuration(time.Since(beginTime)), status)
+			if reason != "" {
+				line += " 原因 " + reason
+			}
+			log.Info(line)
 
 			if err != nil {
 				log.Error("check failed", zap.String("table", tableName), zap.Error(err))
@@ -663,6 +668,42 @@ func (df *Diff) Equal() (err error) {
 	}
 
 	return
+}
+
+// 表级状态，写进结果行，前端据此把「没比对」「被跳过」「中断」的表标成失败；
+// 只看行数的话，一张没有任何产出的表和一张真正没有差异的表是区分不开的。
+const (
+	// statusOK means the table was compared completely, the numbers of the row tell
+	// whether its data is equal.
+	statusOK = "ok"
+	// statusFail means the table was not compared completely, the fix sql of the failed
+	// part is missing.
+	statusFail = "fail"
+	// statusSkipped means the data compare of the table was turned off by the config.
+	statusSkipped = "skipped"
+)
+
+// tableResultStatus returns the status and the reason which are written to the log line
+// of one table.
+func tableResultStatus(td *diff.TableDiff, structEqual bool, err error, ignoreData bool) (string, string) {
+	switch {
+	case ignoreData:
+		return statusSkipped, "配置忽略数据比对"
+	case err != nil:
+		return statusFail, oneLine(err.Error())
+	case len(td.ChunkErrors()) > 0:
+		errs := td.ChunkErrors()
+		return statusFail, oneLine(fmt.Sprintf("%d 个分块比对失败，这部分差异没有输出：%s", len(errs), strings.Join(errs, "; ")))
+	case !structEqual:
+		return statusFail, oneLine("表结构不一致（已按两侧共有的列比对）：" + td.StructCheckReason())
+	}
+
+	return statusOK, ""
+}
+
+// oneLine flattens a message so that it stays on the single log line the gui parses.
+func oneLine(text string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(text, "\n", " "), "\r", " ")
 }
 
 // formatDuration formats the duration as xxhxxmxxs.

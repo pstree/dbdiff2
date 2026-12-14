@@ -287,8 +287,9 @@ func TestApplyConfigDefaults(t *testing.T) {
 	if cfg.ChunkSize != defaultChunkSize || cfg.CheckThreadCount != defaultCheckThreadCount {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
-	if !cfg.UseChecksum || !cfg.UseCheckpoint {
-		t.Fatalf("checksum and checkpoint should be enabled by default: %+v", cfg)
+	// the checksum is off by default, its BIT_XOR aggregate cancels duplicated rows.
+	if cfg.UseChecksum || !cfg.UseCheckpoint {
+		t.Fatalf("checksum should be disabled and checkpoint enabled by default: %+v", cfg)
 	}
 
 	cfg = loadTestConfig(t, `{"chunk-size":1000,"check-thread-count":2,"use-checksum":false,"use-checkpoint":false}`)
@@ -297,6 +298,103 @@ func TestApplyConfigDefaults(t *testing.T) {
 	}
 	if cfg.UseChecksum || cfg.UseCheckpoint {
 		t.Fatalf("the explicit false of the config file should be kept: %+v", cfg)
+	}
+}
+
+func TestClearRunOutputs(t *testing.T) {
+	root := t.TempDir()
+	service := &ConfigService{root: root}
+	sqlDir := filepath.Join(root, "sql")
+	logDir := filepath.Join(root, logDirName)
+	for _, dir := range []string{sqlDir, logDir} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatalf("create %s failed: %v", dir, err)
+		}
+	}
+
+	// 不是本工具产物的文件要保留
+	keep := []string{
+		filepath.Join(sqlDir, "keep.txt"),
+	}
+	remove := []string{
+		filepath.Join(sqlDir, "ztlj_hub.test_insert.sql"),
+		filepath.Join(sqlDir, "ztlj_hub.test_update.sql"),
+		filepath.Join(sqlDir, "ztlj_hub.test_delete.sql"),
+		// 从上一次 SQL 导出的 ID 文件同样是上次的产物
+		filepath.Join(sqlDir, "ztlj_hub.test_insert_ids.sql"),
+		filepath.Join(sqlDir, "ztlj_hub.test_update_ids.sql"),
+		filepath.Join(logDir, "ndsdiff.log"),
+		filepath.Join(logDir, "ndsdiff.progress.log"),
+		// 上次的结果记录与运行状态也不保留
+		filepath.Join(logDir, lastRunFileName),
+		filepath.Join(logDir, runStateFileName),
+	}
+	for _, name := range append(append([]string{}, keep...), remove...) {
+		if err := os.WriteFile(name, []byte("x"), 0644); err != nil {
+			t.Fatalf("write %s failed: %v", name, err)
+		}
+	}
+
+	logFile := filepath.Join(logDir, "ndsdiff.log")
+	if err := service.clearRunOutputs("sql", logFile); err != nil {
+		t.Fatalf("clear the outputs of the last run failed: %v", err)
+	}
+
+	for _, name := range remove {
+		if _, err := os.Stat(name); !os.IsNotExist(err) {
+			t.Fatalf("%s should be removed", filepath.Base(name))
+		}
+	}
+	for _, name := range keep {
+		if _, err := os.Stat(name); err != nil {
+			t.Fatalf("%s should be kept: %v", filepath.Base(name), err)
+		}
+	}
+}
+
+func TestProgressLogPath(t *testing.T) {
+	cases := map[string]string{
+		"log/ndsdiff.log":  "log/ndsdiff.progress.log",
+		"/tmp/a/b/run.log": "/tmp/a/b/run.progress.log",
+		"/tmp/a/b/run":     "/tmp/a/b/run.progress",
+		"":                 "",
+	}
+
+	for input, expect := range cases {
+		if got := progressLogPath(input); got != expect {
+			t.Fatalf("progressLogPath(%q) = %q, expect %q", input, got, expect)
+		}
+	}
+}
+
+func TestParseTableStatsStatus(t *testing.T) {
+	lines := []string{
+		// 结构不一致：差异照常输出，状态 fail 并带原因
+		`[2026/12/14 09:53:55.901 +08:00] [INFO] [diff.go:651] ["表：` + "`ztlj_hub`.`test2`" + ` 新增 1 行 修改 0 行 删除 1 行 耗时 0h0m0s 状态 fail 原因 表结构不一致（已按两侧共有的列比对）：column num not equal, one is 4 another is 3"]`,
+		// 正常完成
+		`[2026/12/14 09:53:57.648 +08:00] [INFO] [diff.go:651] ["表：` + "`ztlj_hub`.`test`" + ` 新增 1 行 修改 1 行 删除 1 行 耗时 0h0m0s 状态 ok"]`,
+		// 旧版本没有状态，仍然按正常的行数解析
+		`[2026/12/13 00:12:06.730 +08:00] [INFO] [diff.go:645] ["表：` + "`ztlj_hub`.`m_gear`" + ` 新增 0 行 修改 775 行 删除 0 行 耗时 0h0m0s"]`,
+	}
+
+	stats := parseTableStats(lines)
+	if len(stats) != 3 {
+		t.Fatalf("expect 3 tables, got %d: %+v", len(stats), stats)
+	}
+
+	if stats[0].Insert != 1 || stats[0].Delete != 1 || stats[0].Status != "fail" {
+		t.Fatalf("unexpected failed table: %+v", stats[0])
+	}
+	if !strings.HasPrefix(stats[0].Reason, "表结构不一致") {
+		t.Fatalf("unexpected reason: %q", stats[0].Reason)
+	}
+
+	if stats[1].Status != "ok" || stats[1].Reason != "" || stats[1].Update != 1 {
+		t.Fatalf("unexpected passed table: %+v", stats[1])
+	}
+
+	if stats[2].Status != "" || stats[2].Update != 775 {
+		t.Fatalf("a line without status should keep the numbers: %+v", stats[2])
 	}
 }
 
@@ -325,7 +423,7 @@ func TestLastResult(t *testing.T) {
 		t.Fatalf("expect no saved result, got %+v", last)
 	}
 
-	tables := []TableStat{{Table: "`ztlj_hub`.`o_rate`", Update: 2, Cost: "0h0m1s"}}
+	tables := []TableStat{{Table: "`ztlj_hub`.`o_rate`", Update: 2, Cost: "0h0m1s", Status: "fail", Reason: "表结构不一致"}}
 	service.saveLastRun(&RunResult{ExitCode: 1, Cost: "0h1m2s", Tables: tables},
 		[]LogLine{{Source: "process", Line: "line-1"}})
 
@@ -336,8 +434,16 @@ func TestLastResult(t *testing.T) {
 	if last.ExitCode != 1 || last.Cost != "0h1m2s" || len(last.Tables) != 1 || last.Tables[0].Update != 2 {
 		t.Fatalf("the saved result is wrong: %+v", last)
 	}
+	// 失败状态要随结果一起保存，重启窗口后表列表仍然能显示失败
+	if last.Tables[0].Status != "fail" || last.Tables[0].Reason != "表结构不一致" {
+		t.Fatalf("the status of the table should be saved: %+v", last.Tables[0])
+	}
 	if last.FinishedAt == "" || len(last.Logs) != 1 || last.Logs[0].Line != "line-1" {
 		t.Fatalf("the saved logs are wrong: %+v", last)
+	}
+	// 结果文件放在 log 目录下
+	if _, err := os.Stat(filepath.Join(service.root, logDirName, lastRunFileName)); err != nil {
+		t.Fatalf("the result should be saved in the log directory: %v", err)
 	}
 
 	// 单表重新对比后替换原来的行，不会新增一行
@@ -355,5 +461,87 @@ func TestLastResult(t *testing.T) {
 	}
 	if last, _ := service.LastResult(); last != nil {
 		t.Fatalf("expect no result after clearing, got %+v", last)
+	}
+}
+
+func TestRunState(t *testing.T) {
+	service := &ConfigService{root: t.TempDir()}
+
+	// 没有记录时下一次是全新的对比
+	if got := service.lastRunState(); got != "" {
+		t.Fatalf("expect no state, got %q", got)
+	}
+
+	// 进程或窗口崩溃时状态停在 running，读出来就是异常中断
+	service.writeRunState(runStateRunning, "2026-01-01 00:00:00")
+	if got := service.lastRunState(); got != runStateInterrupted {
+		t.Fatalf("a left over running state should be an interruption, got %q", got)
+	}
+
+	service.writeRunState(runStateCompleted, "2026-01-01 00:00:00")
+	if got := service.lastRunState(); got != runStateCompleted {
+		t.Fatalf("expect completed, got %q", got)
+	}
+
+	// 用户主动停止 → 下一次是全新的对比
+	service.writeRunState(runStateStopped, "2026-01-01 00:00:00")
+	if got := service.lastRunState(); got != runStateStopped {
+		t.Fatalf("expect stopped, got %q", got)
+	}
+
+	// 状态文件在 log 目录下
+	if _, err := os.Stat(filepath.Join(service.root, logDirName, runStateFileName)); err != nil {
+		t.Fatalf("the state should be saved in the log directory: %v", err)
+	}
+}
+
+func TestTakeStopped(t *testing.T) {
+	service := &ConfigService{}
+	service.mu.Lock()
+	service.cancel = func() {}
+	service.mu.Unlock()
+
+	if service.takeStopped() {
+		t.Fatal("a run which was not stopped should not report stopped")
+	}
+
+	service.Stop()
+	if !service.takeStopped() {
+		t.Fatal("the run should report stopped after the user stopped it")
+	}
+	if service.takeStopped() {
+		t.Fatal("the stopped flag should be cleared after it is read")
+	}
+}
+
+// TestLastResultWhileRunning 覆盖了浏览器在对比过程中打开的按钮状态：
+// 运行中必须报告 running，否则窗口会把「正在对比」显示成「继续对比」。
+func TestLastResultWhileRunning(t *testing.T) {
+	service := &ConfigService{root: t.TempDir()}
+	service.setRunState(runStateRunning, "2026-01-01 00:00:00")
+
+	service.mu.Lock()
+	service.cancel = func() {}
+	service.mu.Unlock()
+
+	last, err := service.LastResult()
+	if err != nil {
+		t.Fatalf("read the result failed: %v", err)
+	}
+	if last == nil || last.State != runStateRunning {
+		t.Fatalf("a running compare should be reported as running, got %+v", last)
+	}
+
+	// 没有任务在跑的时候，残留的 running 才是异常中断
+	service.mu.Lock()
+	service.cancel = nil
+	service.mu.Unlock()
+
+	last, err = service.LastResult()
+	if err != nil {
+		t.Fatalf("read the result failed: %v", err)
+	}
+	if last == nil || last.State != runStateInterrupted {
+		t.Fatalf("a left over running state should be an interruption, got %+v", last)
 	}
 }

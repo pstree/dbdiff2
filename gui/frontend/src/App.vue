@@ -7,7 +7,8 @@ import DbCard from './components/DbCard.vue'
 import LogPanel from './components/LogPanel.vue'
 import SqlPanel from './components/SqlPanel.vue'
 
-const statRegexp = /表：(.+?) 新增 (\d+) 行 修改 (\d+) 行 删除 (\d+) 行 耗时 (\d+h\d+m\d+s)/
+// 结果行尾部带有后端追加的 ` 状态 ok|fail|skipped` 和可选的原因，旧版本没有这一段
+const statRegexp = /表：(.+?) 新增 (\d+) 行 修改 (\d+) 行 删除 (\d+) 行 耗时 (\d+h\d+m\d+s)(.*)$/
 
 // 主题保存在 localStorage，没有记录时使用暗色
 type Theme = 'dark' | 'light'
@@ -47,7 +48,7 @@ function toggleTheme(): void {
 }
 
 // 高级参数在 JSON 里是带连字符的键，单独用一个对象保存，避免在模板里写下标访问
-const advanced = reactive({ chunkSize: 5000, threadCount: 8, useChecksum: true, useCheckpoint: true })
+const advanced = reactive({ chunkSize: 5000, threadCount: 8, useChecksum: false, useCheckpoint: true })
 
 type BaseConfig = Omit<DiffConfig, 'chunk-size' | 'check-thread-count' | 'use-checksum' | 'use-checkpoint'>
 
@@ -88,6 +89,9 @@ const message = ref('')
 const messageType = ref<'info' | 'error'>('info')
 let messageTimer: ReturnType<typeof setTimeout> | undefined
 
+// failedCount is the tables which were not compared completely in this run.
+const failedCount = computed(() => stats.value.filter((item) => isFailed(item)).length)
+
 const totals = computed(() => {
   return stats.value.reduce(
     (acc, item) => {
@@ -100,7 +104,7 @@ const totals = computed(() => {
   )
 })
 
-const lastRun = ref<{ exitCode: number; cost: string } | null>(null)
+const lastRun = ref<{ exitCode: number; cost: string; state: string } | null>(null)
 // lastFinished is the finish time of the restored or just finished compare.
 const lastFinished = ref('')
 
@@ -140,7 +144,7 @@ function fillPendingTables(names: string[]): void {
   stats.value = names
     .map((name) => qualifiedTableName(name))
     .filter((name) => name.length > 0)
-    .map((name) => ({ table: name, insert: 0, update: 0, delete: 0, cost: '' }))
+    .map((name) => ({ table: name, insert: 0, update: 0, delete: 0, cost: '', status: '', reason: '' }))
 }
 
 // markCompared records that the table has a real compare result now.
@@ -156,6 +160,46 @@ function hasResult(name: string): boolean {
   return comparedTables.value.includes(tableKey(name))
 }
 
+// isFailed reports whether the table was not compared completely: the backend marks the
+// tables which failed, were skipped or of which a part was not compared.
+function isFailed(item: TableStat): boolean {
+  return item.status !== '' && item.status !== 'ok'
+}
+
+// failTitle is the tooltip of the failed badge, it explains why the table failed.
+function failTitle(item: TableStat): string {
+  return item.reason || '该表没有完成比对'
+}
+
+// parseStatTail reads the ` 状态 ok 原因 ...` tail which the diff inspector appends to
+// the numbers of a table, an older log line has no tail and stays without a status.
+function parseStatTail(tail: string): { status: string; reason: string } {
+  const text = tail.replace(/"\]\s*$/, '').replace(/"\s*$/, '').trim()
+  if (!text.startsWith('状态 ')) {
+    return { status: '', reason: '' }
+  }
+
+  const rest = text.slice('状态 '.length)
+  const mark = ' 原因 '
+  const index = rest.indexOf(mark)
+  if (index < 0) {
+    return { status: rest.trim(), reason: '' }
+  }
+
+  return {
+    status: rest.slice(0, index).trim(),
+    reason: rest.slice(index + mark.length).replace(/\\"/g, '"').trim()
+  }
+}
+
+// markUncompared marks every table which got no result in this run as failed, a table
+// which was skipped or never reached looks like a table without any difference otherwise.
+function markUncompared(): void {
+  stats.value = stats.value.map((item) =>
+    hasResult(item.table) ? item : { ...item, status: 'fail', reason: '本次运行没有返回该表的对比结果' }
+  )
+}
+
 // nowText formats the current time like the backend does for the saved result.
 function nowText(): string {
   const date = new Date()
@@ -169,14 +213,21 @@ function nowText(): string {
 async function restoreLastRun(): Promise<void> {
   try {
     const last: LastRun | null = await ConfigService.LastResult()
-    if (!last || !last.tables || last.tables.length === 0) {
+    if (!last) {
+      return
+    }
+
+    // 只要知道上一次是怎么结束的就要恢复按钮，即使没有表结果（第一次运行就被中断）
+    lastRun.value = { exitCode: last.exitCode, cost: last.cost, state: last.state }
+    // 对比还在跑（比如用浏览器打开正在运行的窗口）时按钮显示对比中，而不是继续对比
+    running.value = last.state === 'running'
+    if (!last.tables || last.tables.length === 0) {
       return
     }
 
     stats.value = last.tables.map((item) => ({ ...item }))
     comparedTables.value = last.tables.map((item) => tableKey(item.table))
     logs.value = (last.logs || []).map((item) => ({ ...item }))
-    lastRun.value = { exitCode: last.exitCode, cost: last.cost }
     lastFinished.value = last.finishedAt || ''
     progress.value = ''
 
@@ -253,15 +304,28 @@ function pickDefaultTable(items: TableStat[]): void {
   selectedTable.value = first ? first.table : items[0]?.table || ''
 }
 
+// resumeNext reports whether the last compare died before it finished. In that case the
+// button continues the run and keeps the checkpoints and the sql of the interrupted run.
+const resumeNext = computed(() => lastRun.value?.state === 'interrupted')
+// runningResume keeps the mode of the running task, the last result is cleared when the
+// run starts so it can't be read from `lastRun` any more.
+const runningResume = ref(false)
+
 const statusText = computed(() => {
   if (running.value) {
-    return '正在对比'
+    return runningResume.value ? '正在继续对比' : '正在对比'
   }
   if (reRunning.value) {
     return '正在重新对比'
   }
   if (!lastRun.value) {
     return '待运行'
+  }
+  if (lastRun.value.state === 'interrupted') {
+    return '对比中断'
+  }
+  if (lastRun.value.state === 'stopped') {
+    return '已停止'
   }
 
   return lastRun.value.exitCode === 0 ? '数据一致' : '存在差异'
@@ -328,7 +392,7 @@ function applyConfig(cfg: DiffConfig): void {
   ignoreText.value = (cfg.ignoreColumns || []).join('\n')
   advanced.chunkSize = cfg['chunk-size'] || 5000
   advanced.threadCount = cfg['check-thread-count'] || 8
-  advanced.useChecksum = cfg['use-checksum'] ?? true
+  advanced.useChecksum = cfg['use-checksum'] ?? false
   advanced.useCheckpoint = cfg['use-checkpoint'] ?? true
   fillPendingTables(cfg.includeTable || [])
 }
@@ -367,12 +431,15 @@ function appendLog(line: LogLine): void {
     return
   }
 
+  const tail = parseStatTail(match[6] || '')
   const stat: TableStat = {
     table: match[1],
     insert: Number(match[2]),
     update: Number(match[3]),
     delete: Number(match[4]),
-    cost: match[5]
+    cost: match[5],
+    status: tail.status,
+    reason: tail.reason
   }
   // the row of this table may already exist as a pending one, fill it in place so the
   // list keeps its order and the numbers replace the dash immediately.
@@ -448,8 +515,11 @@ async function run(): Promise<void> {
   }
 
   const cfg = collectConfig()
+  // 上次异常中断时这次是继续对比，后端会保留断点与已产出的 SQL
+  const resume = resumeNext.value
 
   running.value = true
+  runningResume.value = resume
   logs.value = []
   progress.value = ''
   // keep the table list of the config, the rows are filled with the numbers while the
@@ -461,15 +531,20 @@ async function run(): Promise<void> {
   selectedTable.value = ''
   lastRun.value = null
   lastFinished.value = ''
+  if (resume) {
+    flash('继续上次中断的对比')
+  }
 
   try {
     const result: RunResult | null = await ConfigService.RunDiff(cfg)
     if (result) {
       stats.value = mergeStats(stats.value, result.tables || [])
       comparedTables.value = (result.tables || []).map((item) => tableKey(item.table))
+      // 没有返回结果的表（被跳过、运行中断）在列表里标成失败，否则和「没有差异」无法区分
+      markUncompared()
       sql.value = result.sql
       pickDefaultTable(stats.value)
-      lastRun.value = { exitCode: result.exitCode, cost: result.cost }
+      lastRun.value = { exitCode: result.exitCode, cost: result.cost, state: result.state }
       lastFinished.value = nowText()
       flash(result.exitCode === 0 ? '对比完成：数据一致' : `对比完成：存在差异（exit ${result.exitCode}）`)
     }
@@ -477,6 +552,7 @@ async function run(): Promise<void> {
     flash(errorText(err), 'error')
   } finally {
     running.value = false
+    runningResume.value = false
     await refreshInfo()
   }
 }
@@ -587,6 +663,18 @@ onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('focus', onFocus)
   Events.On('diff:log', (event: { data: LogLine }) => appendLog(event.data))
+  // 后端广播对比的启停，浏览器窗口与发起对比的窗口保持同一个按钮状态
+  Events.On('diff:state', (event: { data: string }) => {
+    const state = event.data
+    running.value = state === 'running'
+    if (state === 'running') {
+      runningResume.value = false
+      return
+    }
+    runningResume.value = false
+    // 另一个窗口发起或结束的对比，本窗口重新读取结果（等后端把结果写完）
+    setTimeout(() => void restoreLastRun(), 600)
+  })
 
   await refreshInfo()
   try {
@@ -675,7 +763,7 @@ onMounted(async () => {
             {{ theme === 'dark' ? '白天' : '黑夜' }}
           </button>
           <button class="ghost" @click="openConfig">{{ showConfig ? '关闭配置' : '配置' }}</button>
-          <button class="primary" @click="run" :disabled="running || reRunning !== ''">{{ running ? '对比中…' : '开始对比' }}</button>
+          <button class="primary" @click="run" :disabled="running || reRunning !== ''">{{ running ? '对比中…' : resumeNext ? '继续对比' : '开始对比' }}</button>
           <button class="danger" @click="stop" :disabled="!running && reRunning === ''">停止</button>
         </div>
       </div>
@@ -802,6 +890,7 @@ onMounted(async () => {
           <header class="list-head">
             <h3>表列表</h3>
             <span class="list-count">{{ stats.length }} 张</span>
+            <span v-if="failedCount > 0" class="list-failed">{{ failedCount }} 张失败</span>
             <button
               class="list-action"
               :disabled="extractingIDs || running || reRunning !== '' || comparedTables.length === 0"
@@ -824,7 +913,10 @@ onMounted(async () => {
               @click="selectTable(item.table)"
               @keydown.enter="selectTable(item.table)"
             >
-              <span class="row-name">{{ item.table }}</span>
+              <span class="row-name">
+                <span class="row-title">{{ item.table }}</span>
+                <b v-if="isFailed(item)" class="row-fail" :title="failTitle(item)">失败</b>
+              </span>
               <span class="row-nums">
                 <template v-if="hasResult(item.table)">
                   <b class="insert">+{{ item.insert }}</b>
@@ -1308,6 +1400,18 @@ h4 {
   font-variant-numeric: tabular-nums;
 }
 
+/* 表列表标题条上的失败表数量 */
+.list-failed {
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 84, 112, 0.4);
+  background: rgba(255, 84, 112, 0.12);
+  color: var(--danger);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
 .list-action {
   margin-left: auto;
   padding: 3px 10px;
@@ -1363,9 +1467,30 @@ h4 {
 .row-name {
   flex: 1;
   min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-family: var(--mono);
+}
+
+.row-title {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 没有完成比对（未比对 / 被跳过 / 分块失败）的表在名字后面标红 */
+.row-fail {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 84, 112, 0.4);
+  background: rgba(255, 84, 112, 0.12);
+  color: var(--danger);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.6;
   white-space: nowrap;
 }
 

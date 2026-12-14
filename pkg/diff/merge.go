@@ -14,8 +14,6 @@
 package diff
 
 import (
-	"strconv"
-
 	"github.com/pingcap/log"
 	"github.com/pingcap/parser/model"
 	"github.com/pingcap/tidb-tools/pkg/dbutil"
@@ -46,47 +44,11 @@ func (r RowDatas) Less(i, j int) bool {
 			log.Fatal("data don't have column", zap.String("column", col.Name.O), zap.Reflect("data", r.Rows[j].Data))
 		}
 
-		if col1.IsNull {
-			if col2.IsNull {
-				continue
-			}
-
-			return true
+		// the same exact comparison which compareData uses, so the order of the heap and
+		// the order of the compare never disagree.
+		if cmp := compareColumnData(col, col1, col2); cmp != 0 {
+			return cmp < 0
 		}
-		if col2.IsNull {
-			return false
-		}
-
-		strData1 := string(col1.Data)
-		strData2 := string(col2.Data)
-
-		if needQuotes(col.FieldType) {
-			if strData1 == strData2 {
-				continue
-			}
-			if strData1 > strData2 {
-				return false
-			}
-			return true
-		}
-
-		num1, err1 := strconv.ParseFloat(strData1, 64)
-		if err1 != nil {
-			log.Fatal("convert string to float failed", zap.String("column", col.Name.O), zap.String("data", strData1), zap.Error(err1))
-		}
-		num2, err2 := strconv.ParseFloat(strData2, 64)
-		if err2 != nil {
-			log.Fatal("convert string to float failed", zap.String("column", col.Name.O), zap.String("data", strData2), zap.Error(err2))
-		}
-
-		if num1 == num2 {
-			continue
-		}
-		if num1 > num2 {
-			return false
-		}
-		return true
-
 	}
 
 	return false

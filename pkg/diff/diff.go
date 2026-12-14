@@ -21,7 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
-	"strconv"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -135,6 +135,26 @@ type TableDiff struct {
 	// the columns are still selected so the insert sql can contain all the columns
 	ignoreColumnSet map[string]struct{} `json:"-"`
 
+	// compareColumns are the columns which the target table and every source table have
+	// in common, in the target's order. The rows are read and compared by these columns
+	// only, so a column which only one side has doesn't abort the compare of the whole
+	// table: the table is compared by the rest of the columns and reported as failed by
+	// the struct check.
+	compareColumns []*model.ColumnInfo `json:"-"`
+
+	// orderKeyCols are the columns which sort and match the rows, they always belong to
+	// compareColumns so the order by and the where clause can run on both sides.
+	orderKeyCols []*model.ColumnInfo `json:"-"`
+
+	// structReason is the reason why the struct check failed, it is empty when the
+	// struct of the tables is equal.
+	structReason string `json:"-"`
+
+	// chunkErrs keeps the errors of the chunks which failed, such a chunk writes no fix
+	// sql, so the table has to be reported as failed instead of 0 rows of difference.
+	chunkErrMu sync.Mutex
+	chunkErrs  []string
+
 	// progressMu protects the fields below, they are only used by the progress log
 	progressMu       sync.Mutex
 	tableBegin       time.Time
@@ -177,9 +197,9 @@ func (t *TableDiff) Equal(ctx context.Context, writeFixSQL func(dmlType DMLType,
 			return false, false, errors.Trace(err)
 		}
 
-		if !structEqual {
-			return false, false, nil
-		}
+		// a different struct is reported as failed but doesn't stop the compare any more:
+		// the data is still compared by the columns which both sides have, otherwise all
+		// the differences of such a table are silently lost.
 	}
 
 	if !t.IgnoreDataCheck {
@@ -212,11 +232,36 @@ func (t *TableDiff) CheckTableStruct(ctx context.Context) (bool, error) {
 		eq, msg := dbutil.EqualTableInfo(sourceTable.info, t.TargetTable.info)
 		if !eq {
 			log.Warn("table struct is not equal", zap.String("reason", msg))
+			t.structReason = msg
 			return false, nil
 		}
 	}
 
 	return true, nil
+}
+
+// StructCheckReason returns the reason why the struct check failed, it is empty when the
+// struct of the tables is equal.
+func (t *TableDiff) StructCheckReason() string {
+	return t.structReason
+}
+
+// ChunkErrors returns the errors of the chunks which failed to be compared, a table with
+// such a chunk is not compared completely and must be reported as failed.
+func (t *TableDiff) ChunkErrors() []string {
+	t.chunkErrMu.Lock()
+	defer t.chunkErrMu.Unlock()
+
+	return append([]string(nil), t.chunkErrs...)
+}
+
+// recordChunkError keeps the error of a chunk, the chunk writes no fix sql, so the table
+// has to be reported as failed instead of 0 rows of difference.
+func (t *TableDiff) recordChunkError(chunk *ChunkRange, err error) {
+	t.chunkErrMu.Lock()
+	defer t.chunkErrMu.Unlock()
+
+	t.chunkErrs = append(t.chunkErrs, fmt.Sprintf("chunk %d: %v", chunk.ID, err))
 }
 
 // 检查校验数据相同配置
@@ -258,8 +303,84 @@ func (t *TableDiff) getTableInfo(ctx context.Context) error {
 	}
 
 	t.buildIgnoreColumnSet()
+	t.buildCompareColumns()
 
 	return nil
+}
+
+// buildCompareColumns keeps the columns which the target table and every source table
+// have in common, in the target's order. A column which only one side has is dropped
+// from the compare instead of failing the whole table.
+func (t *TableDiff) buildCompareColumns() {
+	common := make(map[string]struct{}, len(t.TargetTable.info.Columns))
+	for _, col := range t.TargetTable.info.Columns {
+		common[col.Name.O] = struct{}{}
+	}
+
+	for _, sourceTable := range t.SourceTables {
+		for name := range common {
+			if dbutil.FindColumnByName(sourceTable.info.Columns, name) == nil {
+				delete(common, name)
+			}
+		}
+	}
+
+	columns := make([]*model.ColumnInfo, 0, len(common))
+	for _, col := range t.TargetTable.info.Columns {
+		if _, ok := common[col.Name.O]; ok {
+			columns = append(columns, col)
+		}
+	}
+	t.compareColumns = columns
+
+	// the order key comes from the primary/unique key of the target, the same rule as
+	// dbutil.SelectUniqueOrderKey uses; when one of its columns is not compared the whole
+	// set of compared columns is used instead.
+	_, keyCols := dbutil.SelectUniqueOrderKey(t.TargetTable.info)
+	for _, keyCol := range keyCols {
+		if _, ok := common[keyCol.Name.O]; !ok {
+			keyCols = columns
+			break
+		}
+	}
+	t.orderKeyCols = keyCols
+}
+
+// hasCompareColumn reports whether the column takes part in the compare.
+func (t *TableDiff) hasCompareColumn(name string) bool {
+	for _, col := range t.compareColumns {
+		if col.Name.O == name {
+			return true
+		}
+	}
+
+	return false
+}
+
+// splitFields returns the columns which split the table into chunks. They have to exist
+// in the target and in every source table, otherwise the where clause of the chunk can't
+// be run on the source, so the first column of the order key is used when the config
+// doesn't specify the fields.
+func (t *TableDiff) splitFields() string {
+	if len(t.Fields) != 0 {
+		fields := make([]string, 0, len(t.compareColumns))
+		for _, field := range strings.Split(t.Fields, ",") {
+			name := strings.TrimSpace(field)
+			if name == "" || !t.hasCompareColumn(name) {
+				continue
+			}
+			fields = append(fields, name)
+		}
+		if len(fields) != 0 {
+			return strings.Join(fields, ",")
+		}
+	}
+
+	if len(t.orderKeyCols) == 0 {
+		return ""
+	}
+
+	return t.orderKeyCols[0].Name.O
 }
 
 // buildIgnoreColumnSet builds the set of the columns which are ignored when comparing
@@ -289,6 +410,11 @@ func (t *TableDiff) isIgnoredColumn(column string) bool {
 
 // CheckTableData checks table's data
 func (t *TableDiff) CheckTableData(ctx context.Context) (equal bool, err error) {
+	if len(t.compareColumns) == 0 {
+		return false, errors.Errorf("%s has no column in common with the source tables, the data can't be compared",
+			dbutil.TableName(t.TargetTable.Schema, t.TargetTable.Table))
+	}
+
 	table := t.TargetTable
 
 	useTiDB := false
@@ -313,7 +439,7 @@ func (t *TableDiff) CheckTableData(ctx context.Context) (equal bool, err error) 
 		if t.checkpointOff {
 			cpDB = nil
 		}
-		chunks, err = SplitChunks(ctx, table, t.Fields, t.Range, t.ChunkSize, t.Collation, useTiDB, cpDB)
+		chunks, err = SplitChunks(ctx, table, t.splitFields(), t.Range, t.ChunkSize, t.Collation, useTiDB, cpDB)
 		if err != nil {
 			return false, errors.Trace(err)
 		}
@@ -453,6 +579,7 @@ func (t *TableDiff) checkChunksDataEqual(ctx context.Context, filterByRand bool,
 			eq, err := t.checkChunkDataEqual(ctx, filterByRand, chunk)
 			if err != nil {
 				log.Error("check chunk data equal failed", zap.String("chunk", chunk.String()), zap.Error(err))
+				t.recordChunkError(chunk, err)
 				resultCh <- false
 			} else {
 				if !eq {
@@ -475,6 +602,34 @@ func formatDuration(d time.Duration) string {
 	return fmt.Sprintf("%dh%dm%ds", int(d.Hours()), int(d.Minutes())%60, int(d.Seconds())%60)
 }
 
+// progressLogger writes the progress lines of every table, they are kept in a file of
+// their own so the table results of the main log file are not buried under them.
+var progressLogger *zap.Logger
+
+// SetProgressLogger sets the logger which keeps the progress lines, a nil logger makes
+// the progress lines go to the main log.
+func SetProgressLogger(lg *zap.Logger) {
+	progressLogger = lg
+}
+
+// ProgressLogFileName returns the file which keeps the progress lines, it sits next to
+// the main log file: log/ndsdiff.log -> log/ndsdiff.progress.log
+func ProgressLogFileName(logFile string) string {
+	ext := filepath.Ext(logFile)
+
+	return strings.TrimSuffix(logFile, ext) + ".progress" + ext
+}
+
+// progressLog writes one progress line, the table results keep going to the main logger.
+func progressLog(msg string) {
+	if progressLogger == nil {
+		log.Info(msg)
+		return
+	}
+
+	progressLogger.Info(msg)
+}
+
 // startProgress resets the progress of the table and logs the begin line.
 func (t *TableDiff) startProgress(totalChunks int) {
 	t.progressMu.Lock()
@@ -483,7 +638,7 @@ func (t *TableDiff) startProgress(totalChunks int) {
 	t.lastProgressTime = time.Time{}
 	t.progressMu.Unlock()
 
-	log.Info(fmt.Sprintf("进度：%s 开始比对，共 %d 块",
+	progressLog(fmt.Sprintf("进度：%s 开始比对，共 %d 块",
 		dbutil.TableName(t.TargetTable.Schema, t.TargetTable.Table), totalChunks))
 }
 
@@ -513,7 +668,7 @@ func (t *TableDiff) logProgress() {
 	t.progressMu.Unlock()
 
 	total, success, failed, ignore := t.summaryInfo.get()
-	log.Info(fmt.Sprintf("进度：%s 已比对 %d/%d 块 共 %d 行 耗时 %s",
+	progressLog(fmt.Sprintf("进度：%s 已比对 %d/%d 块 共 %d 行 耗时 %s",
 		dbutil.TableName(t.TargetTable.Schema, t.TargetTable.Table),
 		success+failed+ignore, total, rows, formatDuration(time.Since(begin))))
 }
@@ -621,7 +776,9 @@ func (t *TableDiff) compareRows(ctx context.Context, chunk *ChunkRange) (bool, e
 	sourceRows := make(map[string][]map[string]*dbutil.ColumnData)
 	args := utils.StringsToInterfaces(chunk.Args)
 
-	targetRows, orderKeyCols, err := getChunkRows(ctx, t.TargetTable.Conn, t.TargetTable.Schema, t.TargetTable.Table, t.TargetTable.info, chunk.Where, args, t.Collation)
+	orderKeyCols := t.orderKeyCols
+
+	targetRows, err := getChunkRows(ctx, t.TargetTable.Conn, t.TargetTable.Schema, t.TargetTable.Table, t.compareColumns, orderKeyCols, chunk.Where, args, t.Collation)
 	if err != nil {
 		return false, errors.Trace(err)
 	}
@@ -635,7 +792,7 @@ func (t *TableDiff) compareRows(ctx context.Context, chunk *ChunkRange) (bool, e
 	}
 
 	for i, sourceTable := range t.SourceTables {
-		rows, _, err := getChunkRows(ctx, sourceTable.Conn, sourceTable.Schema, sourceTable.Table, sourceTable.info, chunk.Where, args, t.Collation)
+		rows, err := getChunkRows(ctx, sourceTable.Conn, sourceTable.Schema, sourceTable.Table, t.compareColumns, orderKeyCols, chunk.Where, args, t.Collation)
 		if err != nil {
 			return false, errors.Trace(err)
 		}
@@ -844,6 +1001,12 @@ func generateDML(tp string, data map[string]*dbutil.ColumnData, table *model.Tab
 				continue
 			}
 
+			// a column which only the target table has can't be taken from the source row,
+			// it is left to the default value of the target table instead.
+			if _, ok := data[col.Name.O]; !ok {
+				continue
+			}
+
 			colNames = append(colNames, dbutil.ColumnName(col.Name.O))
 			values = append(values, columnValue(col, data[col.Name.O]))
 		}
@@ -1021,70 +1184,44 @@ func (t *TableDiff) compareData(map1, map2 map[string]*dbutil.ColumnData, orderK
 			err = errors.Errorf("don't have key %s", col.Name.O)
 			return
 		}
-		if needQuotes(col.FieldType) {
-			strData1 := string(data1.Data)
-			strData2 := string(data2.Data)
 
-			if len(strData1) == len(strData2) && strData1 == strData2 {
-				continue
-			}
-
-			if strData1 < strData2 {
-				cmp = -1
-			} else if strData1 > strData2 {
-				cmp = 1
-			}
-			break
-
-		} else {
-			num1, err1 := strconv.ParseFloat(string(data1.Data), 64)
-			num2, err2 := strconv.ParseFloat(string(data2.Data), 64)
-			if err1 != nil || err2 != nil {
-				err = errors.Errorf("convert %s, %s to float failed, err1: %v, err2: %v", string(data1.Data), string(data2.Data), err1, err2)
-				return
-			}
-
-			if num1 == num2 {
-				continue
-			}
-
-			if num1 < num2 {
-				cmp = -1
-			} else if num1 > num2 {
-				cmp = 1
-			}
-			break
+		// the values are compared exactly, a float would round a bigint id and treat two
+		// different rows as the same one.
+		cmp = int32(compareColumnData(col, data1, data2))
+		if cmp == 0 {
+			continue
 		}
+		break
 	}
 
 	return
 }
 
-func getChunkRows(ctx context.Context, db *sql.DB, schema, table string, tableInfo *model.TableInfo, where string,
-	args []interface{}, collation string) ([]map[string]*dbutil.ColumnData, []*model.ColumnInfo, error) {
-	orderKeys, orderKeyCols := dbutil.SelectUniqueOrderKey(tableInfo)
-
-	columnNames := make([]string, 0, len(tableInfo.Columns))
-	for _, col := range tableInfo.Columns {
+// getChunkRows reads the rows of one chunk, the columns are the ones which both sides
+// have so the query also runs on a source table whose struct is not equal to the target.
+func getChunkRows(ctx context.Context, db *sql.DB, schema, table string, columns, orderKeyCols []*model.ColumnInfo, where string,
+	args []interface{}, collation string) ([]map[string]*dbutil.ColumnData, error) {
+	columnNames := make([]string, 0, len(columns))
+	for _, col := range columns {
 		columnNames = append(columnNames, dbutil.ColumnName(col.Name.O))
 	}
-	columns := strings.Join(columnNames, ", ")
+
+	orderKeys := make([]string, 0, len(orderKeyCols))
+	for _, col := range orderKeyCols {
+		orderKeys = append(orderKeys, dbutil.ColumnName(col.Name.O))
+	}
 
 	if collation != "" {
 		collation = fmt.Sprintf(" COLLATE \"%s\"", collation)
 	}
 
-	for i, key := range orderKeys {
-		orderKeys[i] = dbutil.ColumnName(key)
-	}
-
 	query := fmt.Sprintf("SELECT /*!40001 SQL_NO_CACHE */ %s FROM %s WHERE %s ORDER BY %s%s",
-		columns, dbutil.TableName(schema, table), where, strings.Join(orderKeys, ","), collation)
+		strings.Join(columnNames, ", "), dbutil.TableName(schema, table), where, strings.Join(orderKeys, ","), collation)
 
 	log.Debug("select data", zap.String("sql", query), zap.Reflect("args", args))
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, nil, errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
 	defer rows.Close()
 
@@ -1092,10 +1229,10 @@ func getChunkRows(ctx context.Context, db *sql.DB, schema, table string, tableIn
 	for rows.Next() {
 		data, err := dbutil.ScanRow(rows)
 		if err != nil {
-			return nil, nil, errors.Trace(err)
+			return nil, errors.Trace(err)
 		}
 		datas = append(datas, data)
 	}
 
-	return datas, orderKeyCols, errors.Trace(rows.Err())
+	return datas, errors.Trace(rows.Err())
 }
