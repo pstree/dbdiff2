@@ -545,3 +545,42 @@ func TestLastResultWhileRunning(t *testing.T) {
 		t.Fatalf("a left over running state should be an interruption, got %+v", last)
 	}
 }
+
+func TestIncludeTableFor(t *testing.T) {
+	entries := []string{
+		"o_new_product_market_plan_list,123",
+		"`ztlj_hub`.`b_bill`,50",
+		"o_rate",
+	}
+
+	cases := map[string]string{
+		// 保留 `,123` 的主键下限
+		"o_new_product_market_plan_list": "o_new_product_market_plan_list,123",
+		"b_bill":                         "`ztlj_hub`.`b_bill`,50",
+		"o_rate":                         "o_rate",
+		// 配置里没有的表按原样返回
+		"other": "other",
+	}
+
+	for table, expect := range cases {
+		if got := includeTableFor(entries, table); got != expect {
+			t.Fatalf("includeTableFor(%q) = %q, expect %q", table, got, expect)
+		}
+	}
+}
+
+func TestTableIncludeName(t *testing.T) {
+	cases := map[string]string{
+		"orders,123":     "orders",
+		" orders , 123 ": "orders",
+		"orders,abc":     "orders,abc",
+		"orders,":        "orders,",
+		"orders":         "orders",
+	}
+
+	for entry, expect := range cases {
+		if got := tableIncludeName(entry); got != expect {
+			t.Fatalf("tableIncludeName(%q) = %q, expect %q", entry, got, expect)
+		}
+	}
+}

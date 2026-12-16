@@ -113,16 +113,28 @@ function normalizeTable(name: string): string {
   return name.replace(/`/g, '')
 }
 
+// stripTableLimit removes the `,123` primary key limit of an includeTable entry, the
+// rows of the table list are matched by the bare table name the cli logs.
+function stripTableLimit(name: string): string {
+  const text = name.trim()
+  const index = text.lastIndexOf(',')
+  if (index < 0) {
+    return text
+  }
+  const limit = text.slice(index + 1).trim()
+  return /^-?\d+$/.test(limit) ? text.slice(0, index).trim() : text
+}
+
 // tableKey returns the comparable form of a table name, the config stores the plain
 // name while the cli prints the qualified one in the log.
 function tableKey(name: string): string {
-  return normalizeTable(name).trim().toLowerCase()
+  return normalizeTable(stripTableLimit(name)).trim().toLowerCase()
 }
 
 // qualifiedTableName prefixes the plain table name with the target database, so the
 // pending row matches the `db`.`table` which the cli logs when the table is compared.
 function qualifiedTableName(name: string): string {
-  const plain = name.trim()
+  const plain = stripTableLimit(name)
   if (plain === '') {
     return ''
   }

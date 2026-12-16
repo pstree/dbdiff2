@@ -26,6 +26,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
+	"github.com/pingcap/parser/model"
 	"github.com/pingcap/tidb-tools/pkg/dbutil"
 	"github.com/pingcap/tidb-tools/pkg/diff"
 	router "github.com/pingcap/tidb-tools/pkg/table-router"
@@ -354,8 +355,10 @@ func (df *Diff) AdjustTableConfig(cfg *Config) (err error) {
 			return errors.NotFoundf("schema %s.%s", df.targetDB.InstanceID, schemaTables.Schema)
 		}
 
+		tableLimits := make(map[string]string)
 		for _, table := range schemaTables.Tables {
-			matchedTables, err := df.GetMatchTable(df.targetDB, schemaTables.Schema, table, allTables)
+			include := parseTableInclude(table)
+			matchedTables, err := df.GetMatchTable(df.targetDB, schemaTables.Schema, include.name, allTables)
 			if err != nil {
 				return errors.Trace(err)
 			}
@@ -366,6 +369,10 @@ func (df *Diff) AdjustTableConfig(cfg *Config) (err error) {
 					continue
 				} else {
 					tables = append(tables, t)
+					// `table,123` compares only the rows whose primary key is >= 123
+					if include.limit != "" {
+						tableLimits[t] = include.limit
+					}
 				}
 			}
 		}
@@ -394,6 +401,14 @@ func (df *Diff) AdjustTableConfig(cfg *Config) (err error) {
 				})
 			}
 
+			rangeStr := "TRUE"
+			if limit, ok := tableLimits[tableName]; ok {
+				rangeStr, err = primaryKeyRange(tableInfo, limit)
+				if err != nil {
+					return errors.Annotatef(err, "table %s", dbutil.TableName(schemaTables.Schema, tableName))
+				}
+			}
+
 			df.tables[schemaTables.Schema][tableName] = &TableConfig{
 				TableInstance: TableInstance{
 					Schema: schemaTables.Schema,
@@ -401,7 +416,7 @@ func (df *Diff) AdjustTableConfig(cfg *Config) (err error) {
 				},
 				IgnoreColumns:   cfg.IgnoreColumns,
 				TargetTableInfo: tableInfo,
-				Range:           "TRUE",
+				Range:           rangeStr,
 				SourceTables:    sourceTables,
 			}
 		}
@@ -451,6 +466,100 @@ func (df *Diff) AdjustTableConfig(cfg *Config) (err error) {
 		}
 		df.tables[table.Schema][table.Table].Fields = table.Fields
 		df.tables[table.Schema][table.Table].Collation = table.Collation
+	}
+
+	return nil
+}
+
+// tableInclude is one entry of includeTable. The table name may be followed by the
+// smallest primary key value which should be compared: `orders,1000` checks only the
+// rows whose primary key is >= 1000, a plain `orders` checks the whole table.
+type tableInclude struct {
+	name  string
+	limit string
+}
+
+// parseTableInclude splits `table` and `table,123`. An entry whose text after the last
+// comma is not an integer is kept as a table name, so a name which contains a comma
+// still works.
+func parseTableInclude(entry string) tableInclude {
+	text := strings.TrimSpace(entry)
+	index := strings.LastIndex(text, ",")
+	if index < 0 {
+		return tableInclude{name: text}
+	}
+
+	limit := strings.TrimSpace(text[index+1:])
+	if !isIntegerLimit(limit) {
+		return tableInclude{name: text}
+	}
+
+	return tableInclude{name: strings.TrimSpace(text[:index]), limit: limit}
+}
+
+// isIntegerLimit reports whether the text is an integer which is safe to put into the
+// where clause of the chunks.
+func isIntegerLimit(text string) bool {
+	if text == "" {
+		return false
+	}
+	if text[0] == '-' {
+		text = text[1:]
+	}
+	if text == "" {
+		return false
+	}
+
+	for i := 0; i < len(text); i++ {
+		if text[i] < '0' || text[i] > '9' {
+			return false
+		}
+	}
+
+	return true
+}
+
+// primaryKeyRange returns the where clause which keeps the rows whose primary key is not
+// smaller than the limit. The limit is an integer, so it is safe to put it into the sql.
+func primaryKeyRange(tableInfo *model.TableInfo, limit string) (string, error) {
+	pkCols := primaryKeyColumns(tableInfo)
+	if len(pkCols) != 1 {
+		return "", errors.Errorf("%s needs a single column primary key to use the limit %s, got %d columns",
+			tableInfo.Name.O, limit, len(pkCols))
+	}
+
+	col := pkCols[0]
+	if !dbutil.IsNumberType(col.FieldType.Tp) {
+		return "", errors.Errorf("primary key %s of %s is not an integer, the limit %s can't be used",
+			col.Name.O, tableInfo.Name.O, limit)
+	}
+
+	return fmt.Sprintf("%s >= %s", dbutil.ColumnName(col.Name.O), limit), nil
+}
+
+// primaryKeyColumns returns the columns of the primary key of a table.
+func primaryKeyColumns(tableInfo *model.TableInfo) []*model.ColumnInfo {
+	if tableInfo.PKIsHandle {
+		if col := tableInfo.GetPkColInfo(); col != nil {
+			return []*model.ColumnInfo{col}
+		}
+	}
+
+	for _, idx := range tableInfo.Indices {
+		if idx.Name.L != "primary" {
+			continue
+		}
+
+		cols := make([]*model.ColumnInfo, 0, len(idx.Columns))
+		for _, idxCol := range idx.Columns {
+			col := dbutil.FindColumnByName(tableInfo.Columns, idxCol.Name.O)
+			if col == nil {
+				return nil
+			}
+			cols = append(cols, col)
+		}
+
+		return cols
 	}
 
 	return nil

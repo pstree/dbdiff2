@@ -823,7 +823,8 @@ func (s *ConfigService) RecompareTable(cfg DiffConfig, table string) (*TableStat
 
 	// the checkpoint is disabled so that the whole table is compared again.
 	runCfg := cfg
-	runCfg.IncludeTable = []string{plain}
+	// 保留 includeTable 里的 `,123` 过滤值，单表重跑和整表对比的范围一致
+	runCfg.IncludeTable = []string{includeTableFor(cfg.IncludeTable, plain)}
 	runCfg.UseCheckpoint = false
 	runCfg.OutDir = filepath.Join(tmpDir, "sql")
 	runCfg.LogFile = filepath.Join(tmpDir, "recompare.log")
@@ -1325,6 +1326,57 @@ func plainTableName(name string) string {
 	}
 
 	return strings.TrimSpace(plain)
+}
+
+// tableIncludeName returns the table name of an includeTable entry without the `,123`
+// primary key limit.
+func tableIncludeName(entry string) string {
+	text := strings.TrimSpace(entry)
+	index := strings.LastIndex(text, ",")
+	if index < 0 {
+		return text
+	}
+	if !isIntegerLimit(strings.TrimSpace(text[index+1:])) {
+		return text
+	}
+
+	return strings.TrimSpace(text[:index])
+}
+
+// isIntegerLimit reports whether the text is the integer limit of an includeTable entry.
+func isIntegerLimit(text string) bool {
+	if text == "" {
+		return false
+	}
+	if text[0] == '-' {
+		text = text[1:]
+	}
+	if text == "" {
+		return false
+	}
+
+	for i := 0; i < len(text); i++ {
+		if text[i] < '0' || text[i] > '9' {
+			return false
+		}
+	}
+
+	return true
+}
+
+// includeTableFor returns the entry of includeTable which matches the table. The `,123`
+// limit of the entry is kept, so comparing one table alone checks the same rows as the
+// whole run.
+func includeTableFor(entries []string, table string) string {
+	target := normalizeTableKey(table)
+	for _, entry := range entries {
+		name := tableIncludeName(entry)
+		if normalizeTableKey(name) == target || normalizeTableKey(plainTableName(name)) == target {
+			return entry
+		}
+	}
+
+	return table
 }
 
 // normalizeTableKey returns the comparable form of a table name, the saved result may
